@@ -1,0 +1,24 @@
+# Local vendor SDK (imported for builds only)
+/firmware/Start/
+/firmware/Library/
+
+# Keil output and workstation-specific settings
+/firmware/Objects/
+/firmware/Listings/
+/firmware/DebugConfig/
+/firmware/RTE/
+/firmware/KEIL_BUILD.txt
+/firmware/Nu_Link_Driver.ini
+*.uvguix.*
+*.uvoptx
+*.dep
+*.o
+*.d
+*.crf
+*.axf
+*.hex
+*.map
+
+# Local Python cache
+__pycache__/
+*.pyc

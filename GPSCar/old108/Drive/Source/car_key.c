@@ -1,7 +1,7 @@
 /***
 	*************************************************************************************************
 	*	@file  	car_key.c
-	*	@brief   车身4路按键 (PE2/PE3/PG5/PG7, 原KEY5=PG8与电机M3冲突已移除)
+	*	@brief   车身5路按键 (PE2/PE3/PG5/PG7/PA8)
    *************************************************************************************************
    *  @description
 	*
@@ -20,7 +20,8 @@
 
 /*---------------------- 参数 ----------------------------*/
 #define CAR_KEY_DEBOUNCE_MS		20		// 消抖时间
-#define CAR_KEY_LONG_MS			1000	// 长按判定时间
+#define CAR_KEY_LONG_MS			1000
+#define CAR_KEY_LONG4_MS		3000	// K4 long press = 3s (super brake)	// 长按判定时间
 #define CAR_KEY_EVENT_QUEUE		8		// 事件队列深度
 
 /*---------------------- 静态状态 ----------------------------*/
@@ -44,12 +45,16 @@ static CarKeyHW_TypeDef s_keyHW[CAR_KEY_NUM] =
 	{ GPIOE, GPIO_Pin_3, RCC_AHB1Periph_GPIOE, CAR_KEY2, 1, 0, 1, 0, 0 },
 	{ GPIOG, GPIO_Pin_5, RCC_AHB1Periph_GPIOG, CAR_KEY3, 1, 0, 1, 0, 0 },
 	{ GPIOG, GPIO_Pin_7, RCC_AHB1Periph_GPIOG, CAR_KEY4, 1, 0, 1, 0, 0 },
+	{ GPIOA, GPIO_Pin_8, RCC_AHB1Periph_GPIOA, CAR_KEY5, 1, 0, 1, 0, 0 },
 };
 
-/* 事件队列: 每项高4位=事件类型, 低4位=键号 */
-static uint8_t s_evQ[CAR_KEY_EVENT_QUEUE];
-static uint8_t s_evWr = 0;
-static uint8_t s_evRd = 0;
+/* 事件队列: 每项高4位=事件类型, 低4位=键号
+ * 【跨任务】生产者=SafetyTask(5ms扫描), 消费者=UiTask(菜单)。
+ * 两个指针必须 volatile, 否则编译器可能把它们缓存到寄存器里,
+ * 表现为"按键事件偶尔不生效"。 */
+static volatile uint8_t s_evQ[CAR_KEY_EVENT_QUEUE];
+static volatile uint8_t s_evWr = 0;
+static volatile uint8_t s_evRd = 0;
 
 /*---------------------- 内部函数 ----------------------------*/
 
@@ -68,7 +73,7 @@ static void CarKey_PushEvent(uint8_t id, uint8_t type)
 /*************************************************************************************************
 *	函 数 名:	CarKey_Init
 *
-*	函数功能:	初始化4个按键引脚为上拉输入
+*	函数功能:	初始化5个按键引脚为上拉输入
 *
 *************************************************************************************************/
 void CarKey_Init(void)
@@ -76,7 +81,7 @@ void CarKey_Init(void)
 	GPIO_InitTypeDef GPIO_InitStructure;
 	uint8_t i;
 
-	RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOE | RCC_AHB1Periph_GPIOG, ENABLE);
+	RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOA | RCC_AHB1Periph_GPIOE | RCC_AHB1Periph_GPIOG, ENABLE);
 
 	GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IN;
 	GPIO_InitStructure.GPIO_PuPd  = GPIO_PuPd_UP;
@@ -87,6 +92,9 @@ void CarKey_Init(void)
 
 	GPIO_InitStructure.GPIO_Pin = GPIO_Pin_5 | GPIO_Pin_7;
 	GPIO_Init(GPIOG, &GPIO_InitStructure);
+
+	GPIO_InitStructure.GPIO_Pin = GPIO_Pin_8;
+	GPIO_Init(GPIOA, &GPIO_InitStructure);
 
 	for (i = 0; i < CAR_KEY_NUM; i++)
 	{
@@ -141,8 +149,9 @@ void CarKey_Poll(void)
 	/* 长按判定 */
 	for (i = 0; i < CAR_KEY_NUM; i++)
 	{
+		uint32_t longMs = (s_keyHW[i].id == CAR_KEY4) ? CAR_KEY_LONG4_MS : CAR_KEY_LONG_MS;
 		if (s_keyHW[i].stable == 0 && !s_keyHW[i].longSent &&
-			(uint32_t)(now - s_keyHW[i].pressMs) >= CAR_KEY_LONG_MS)
+			(uint32_t)(now - s_keyHW[i].pressMs) >= longMs)
 		{
 			s_keyHW[i].longSent = 1;
 			CarKey_PushEvent(s_keyHW[i].id, CAR_KEY_EVENT_LONG);

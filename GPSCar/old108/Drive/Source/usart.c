@@ -98,8 +98,11 @@ static uint8_t Usart_DebugLock(void)
 		xTaskGetSchedulerState() == taskSCHEDULER_RUNNING &&
 		__get_IPSR() == 0)
 	{
-		xSemaphoreTake(s_dbgMutex, portMAX_DELAY);
-		return 1;
+		/* 【有限等待】原来是 portMAX_DELAY: 万一有任务在持有 printf 锁时卡死,
+		 * 其它任务的所有 printf 也会跟着永久阻塞。20ms 拿不到就无锁发送,
+		 * 宁可输出交错, 也不能把整个系统锁死。 */
+		if (xSemaphoreTake(s_dbgMutex, pdMS_TO_TICKS(20)) == pdTRUE) return 1;
+		return 0;
 	}
 	return 0;
 }
@@ -125,6 +128,44 @@ int fputc(int c, FILE *fp)
 	}
 
 	return (c);	// 返回字符
+}
+
+
+/* ================= [DIAG] 裸串口输出 =================
+ * 不取 s_dbgMutex、不依赖调度器, 可以在中断 / 断言钩子里直接调用。
+ * 只给启动打印、看门狗、异常定位用; 正常日志仍走 printf。
+ * 每个字节都带重试上限, 串口异常时不会卡死。
+ * ==================================================== */
+void Dbg_RawPutc(char c)
+{
+	uint32_t guard = 0;
+
+	USART_SendData(USART1, (u8)c);
+	while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET)
+	{
+		if (++guard > 200000u) break;
+	}
+}
+
+void Dbg_RawPuts(const char *s)
+{
+	if (s == 0) return;
+	while (*s != 0) Dbg_RawPutc(*s++);
+}
+
+void Dbg_RawU32(uint32_t v)
+{
+	char   buf[11];
+	int8_t i = 10;
+
+	buf[i] = 0;
+	do
+	{
+		buf[--i] = (char)('0' + (char)(v % 10u));
+		v /= 10u;
+	} while ((v != 0) && (i > 0));
+
+	Dbg_RawPuts(&buf[i]);
 }
 
 

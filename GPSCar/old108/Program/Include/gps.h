@@ -9,7 +9,7 @@
  * 接收使用 DMA2 Stream2 Channel5 循环模式 + USART空闲中断,
  * 全部为静态缓冲, 不使用动态内存
  */
-#define GPS_BaudRate	9600		// DX-GP10默认9600, 如修改过模块波特率请同步修改
+#define GPS_BaudRate	115200		// DX-GP10默认9600, 如修改过模块波特率请同步修改
 
 #define GPS_USART		USART6
 #define GPS_USART_CLK	RCC_APB2Periph_USART6
@@ -70,5 +70,10 @@ GPS_DataTypeDef *GPS_GetData(void);					// 获取定位数据指针
 void GPS_SendString(char *str);						// 阻塞发送(可用于下发模块配置命令)
 uint16_t GPS_GetQueueDropped(void);					// 因队列满被丢弃的语句条数(诊断用)
 uint32_t GPS_GetRmcCount(void);						// 已解析的RMC语句条数(诊断定位是否生效)
+uint32_t GPS_GetGgaCount(void);						// 已解析的GGA语句条数
+uint32_t GPS_GetChecksumErrors(void);				// NMEA校验错误数
+const char *GPS_GetLastGGA(void);					// 最近一条有效GGA原文
+const char *GPS_GetLastRMC(void);					// 最近一条有效RMC原文
+const char *GPS_GetTalker(void);						// 最近GGA/RMC来源: GP/GB/BD/GN等
 
 #endif //__GPS_H

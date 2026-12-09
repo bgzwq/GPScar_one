@@ -39,6 +39,8 @@ virtualFolder:
         - path: ../Drive/Include/encoder.h
         - path: ../Drive/Source/mpu6050.c
         - path: ../Drive/Include/mpu6050.h
+        - path: ../Drive/Source/hmc5883l.c
+        - path: ../Drive/Include/hmc5883l.h
         - path: ../Drive/Source/sensor_adc.c
         - path: ../Drive/Include/sensor_adc.h
         - path: ../Drive/Source/servo.c
@@ -60,12 +62,12 @@ virtualFolder:
         - path: ../Program/Include/gps.h
         - path: ../Program/Source/bluetooth.c
         - path: ../Program/Include/bluetooth.h
-        - path: ../Program/Source/asrpro.c
-        - path: ../Program/Include/asrpro.h
         - path: ../Program/Source/K230.c
         - path: ../Program/Include/K230.h
         - path: ../Program/Source/lanyacon.c
         - path: ../Program/Include/lanyacon.h
+        - path: ../Program/Source/task_lxp.c
+        - path: ../Program/Include/task_lxp.h
       folders: []
     - name: Mid
       files:
@@ -77,6 +79,10 @@ virtualFolder:
         - path: ../Mid/Inc/mapview.h
         - path: ../Mid/Src/menu.c
         - path: ../Mid/Inc/menu.h
+        - path: ../Mid/Src/map_collent.c
+        - path: ../Mid/Inc/map_collent.h
+        - path: ../Mid/Src/map_store.c
+        - path: ../Mid/Inc/map_store.h
       folders: []
     - name: BSP
       files:

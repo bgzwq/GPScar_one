@@ -1,33 +1,7 @@
-/***
-	***************************************************************************************************
-	*	@file  	menu.c
-	*	@brief  STM32F407ZGT6 智能小车 人机交互(按键菜单 + LCD分页界面)
-   ****************************************************************************************************
-   *  @description
-	*
-	*	按键分配:
-	*	  KEY1: 上一页   KEY2: 下一页   KEY3: 切换工作模式
-	*	  KEY4: 电机自检 (地图页变为"保存地图到SD卡")
-	*	  长按: 地图页 KEY1/KEY2=缩小/放大视野, KEY4=恢复自动缩放
-	*
-	*	分页内容:
-	*	  1 OVERVIEW 概览(模式/目标速度/轮速/电压/距离/定位来源)
-	*	  2 MOTOR    电机(目标/反馈/占空比/方向脚电平/编码器累计)
-	*	  3 SENSOR   传感器(超声波/舵机/电压/亮度/湿度)
-	*	  4 MPU6050  姿态(加速度/角速度/温度)
-	*	  5 GPS      定位(来源/经纬度/速度/航向/卫星)
-	*	  6 IO       按键与LED实时状态
-	*	  7 MAP      轨迹地图(走过的路画成图, 可存到SD卡)
-	*
-	*	运行状态变量(g_mode/g_speed 等)定义在 main.c, 通过 menu.h 中的
-	*	extern 声明共享; 模式切换由 main.c 的 App_SwitchMode 完成。
-	*
-	***************************************************************************************************
-***/
-
-
 #include "menu.h"
 #include <stdio.h>
+#include <math.h>
+#include <string.h>
 #include "FreeRTOS.h"
 #include "task.h"
 #include "delay.h"
@@ -45,811 +19,1496 @@
 #include "gps.h"
 #include "navlog.h"
 #include "mapview.h"
-#include "K230.h"
+#include "arm_link.h"
+#include "pick_task.h"
 #include "uart_host.h"
+#include "bluetooth.h"
 #include "lidar.h"
+#include "hmc5883l.h"
 #include "servo.h"
 #include "estop.h"
-#include "map_collent.h"
+#include "map_store.h"
 #include "lanyacon.h"
+#include "task_lxp.h"
+#include "push_return.h"
 #include "ff.h"
 
-
-/* LCD/串口用的模式名(定宽6字符, 防止刷新残留) */
 static const char *s_modeName[MODE_NUM] =
-{ "IDLE  ", "MANUAL", "PATROL", "SCAN  ", "APPRCH", "ALIGN ", "WAIT  ", "UNLOAD",
-  "CHECK ", "RETURN", "ESTOP ", "AVOID ", "RADAR ", "VISION" };
-
-/*---------------------- 分页定义 ----------------------------*/
-typedef enum
 {
-	PAGE_OVERVIEW = 0,	// 概览
-	PAGE_COMM,
-	PAGE_MOTOR,			// 电机
-	PAGE_SENSOR,		// 传感器
-	PAGE_MPU,			// MPU6050姿态
-	PAGE_GPS,			// GPS融合定位
-	PAGE_IO,			// 按键/LED状态
-	PAGE_MAP,			// 拓扑与轨迹地图
-	PAGE_TF,
-	PAGE_DEBUG,
-	PAGE_NUM
-} MenuPage_TypeDef;
-
-static uint8_t s_page = PAGE_OVERVIEW;
-
-/* 地图保存结果的临时提示(只显示几秒, 之后回到正常信息行) */
-/* 页名(定宽4字符) */
-static const char *s_pageName[PAGE_NUM] =
-{ "HOME", "ESP ", "MOTR", "SENS", "MPU ", "GPS ", "IO  ", "MAP ", "TF  ", "DBG " };
-
-/* 电机方向脚查找表(与motor.h一致), 用于回读实际电平 */
-static const struct { GPIO_TypeDef *port; uint16_t pin; } s_motorDirPin[4][2] =
-{
-	{ {M1_IN1_PORT, M1_IN1_PIN}, {M1_IN2_PORT, M1_IN2_PIN} },
-	{ {M2_IN1_PORT, M2_IN1_PIN}, {M2_IN2_PORT, M2_IN2_PIN} },
-	{ {M3_IN1_PORT, M3_IN1_PIN}, {M3_IN2_PORT, M3_IN2_PIN} },
-	{ {M4_IN1_PORT, M4_IN1_PIN}, {M4_IN2_PORT, M4_IN2_PIN} },
+    "IDLE  ", "MANUAL", "PATROL", "SCAN  ", "APPRCH", "ALIGN ", "WAIT  ", "UNLOAD",
+    "CHECK ", "RETURN", "ESTOP ", "AVOID ", "RADAR ", "VISION"
 };
 
-/* 函数声明 */
+typedef enum
+{
+    PAGE_HOME = 0,
+    PAGE_MOTOR,
+    PAGE_LIDAR,
+    PAGE_SENSOR,
+    PAGE_MPU,
+    PAGE_HMC,
+    PAGE_GPS,
+    PAGE_BD,
+    PAGE_COMM,
+    PAGE_MAP,
+    PAGE_TF,
+    PAGE_IO,
+    PAGE_DEBUG,
+    PAGE_SPECIAL,
+    PAGE_NUM
+} MenuPage_TypeDef;
+
+#define HOME_TILE_COUNT  7
+#define HOME_VISIBLE     6
+
+static uint8_t s_page = PAGE_HOME;
+static uint8_t s_homeSelection;
+static uint8_t s_homeOffset;
+static uint8_t s_commView;
+static uint8_t s_bdSentence;
+static uint8_t s_mapView;
+static uint8_t s_lidarView;
+
+static const uint8_t s_homePages[HOME_TILE_COUNT] =
+{
+    PAGE_MOTOR, PAGE_LIDAR, PAGE_MPU, PAGE_MAP, PAGE_COMM, PAGE_TF, PAGE_SPECIAL
+};
+
+static const struct { GPIO_TypeDef *port; uint16_t pin; } s_motorDirPin[4][2] =
+{
+    { {M1_IN1_PORT, M1_IN1_PIN}, {M1_IN2_PORT, M1_IN2_PIN} },
+    { {M2_IN1_PORT, M2_IN1_PIN}, {M2_IN2_PORT, M2_IN2_PIN} },
+    { {M3_IN1_PORT, M3_IN1_PIN}, {M3_IN2_PORT, M3_IN2_PIN} },
+    { {M4_IN1_PORT, M4_IN1_PIN}, {M4_IN2_PORT, M4_IN2_PIN} },
+};
+
 static void Menu_SelfTestStart(void);
 static void Menu_SelfTestTick(void);
-static void Menu_PageOverview(void);
+static void Menu_PageHome(void);
 static void Menu_PageComm(void);
 static void Menu_PageDebug(void);
 static void Menu_PageMotor(void);
+static void Menu_PageLidar(void);
+static void Menu_PageLidarPacket(void);
 static void Menu_PageSensor(void);
 static void Menu_PageMpu(void);
+static void Menu_PageHmc(void);
 static void Menu_PageGps(void);
+static void Menu_PageBd(void);
 static void Menu_PageIO(void);
 static void Menu_PageMap(void);
+static void Menu_PageMapTask(void);
 static void Menu_PageTf(void);
+static void Menu_PageSpecial(void);
+static void Menu_DrawSuperBrake(void);
 
+static void Gui_Text(uint16_t x, uint16_t y, char *text, uint32_t color)
+{
+    LCD_SetColor(color);
+    LCD_DisplayString(x, y, text);
+}
 
-/*************************************************************************************************
-*	函 数 名:	Menu_GetModeName
-*
-*	函数功能:	返回当前模式名字符串
-*
-*************************************************************************************************/
+static void Gui_Text12(uint16_t x, uint16_t y, char *text, uint32_t color)
+{
+    LCD_SetAsciiFont(&ASCII_Font12);
+    Gui_Text(x, y, text, color);
+    LCD_SetAsciiFont(&ASCII_Font16);
+}
+
+static void Gui_Box(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t border, uint32_t fill)
+{
+    if (fill)
+    {
+        LCD_SetColor(fill);
+        LCD_FillRect(x, y, w, h);
+    }
+    LCD_SetColor(border);
+    LCD_DrawRect(x, y, w, h);
+}
+
+static void Gui_Bar(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                    int32_t value, int32_t maximum, uint32_t color)
+{
+    uint16_t fill;
+    if (maximum <= 0) maximum = 1;
+    if (value < 0) value = 0;
+    if (value > maximum) value = maximum;
+    fill = (uint16_t)((uint32_t)(w - 2) * (uint32_t)value / (uint32_t)maximum);
+    LCD_SetColor(DARK_GREY);
+    LCD_DrawRect(x, y, w, h);
+    if (fill)
+    {
+        LCD_SetColor(color);
+        LCD_FillRect(x + 1, y + 1, fill, h - 2);
+    }
+}
+
+static void Gui_Clipped(uint16_t x, uint16_t y, const char *text, uint8_t length, uint32_t color)
+{
+    char buf[33];
+    if (length > 32) length = 32;
+    strncpy(buf, text, length);
+    buf[length] = 0;
+    Gui_Text12(x, y, buf, color);
+}
+
 const char *Menu_GetModeName(void)
 {
-	if (g_mode >= MODE_NUM) return "???  ";	/* 越界保护: g_mode 直接当数组下标会读飞 */
-	return s_modeName[g_mode];
+    if (g_mode >= MODE_NUM) return "???  ";
+    return s_modeName[g_mode];
 }
 
-/*************************************************************************************************
-*	函 数 名:	Menu_SplashScreen
-*
-*	函数功能:	LCD开机画面 + 开机提示音
-*
-*************************************************************************************************/
 void Menu_SplashScreen(void)
 {
-	LCD_ShowNumMode(Fill_Space);	// 数字多余位补空格(默认补0, 显示难看)
-
-	LCD_SetBackColor(LCD_BLACK);
-	LCD_Clear();
-	LCD_SetAsciiFont(&ASCII_Font20);
-	LCD_SetColor(LCD_CYAN);
-	LCD_DisplayString(20, 90, "Smart Car");
-	LCD_SetColor(LCD_WHITE);
-	LCD_SetAsciiFont(&ASCII_Font16);
-	LCD_DisplayString(20, 120, "STM32F407ZGT6");
-
-	Buzzer_Beep(2000, 80);	// 开机提示音
-	Delay_ms(800);
-
+    LCD_ShowNumMode(Fill_Space);
+    LCD_SetBackColor(LCD_BLACK);
+    LCD_Clear();
+    LCD_SetAsciiFont(&ASCII_Font20);
+    Gui_Text(20, 90, "Smart Car", LCD_CYAN);
+    LCD_SetAsciiFont(&ASCII_Font16);
+    Gui_Text(20, 120, "STM32F407ZGT6", LCD_WHITE);
+    Buzzer_Beep(2000, 80);
+    Delay_ms(800);
 }
 
-/*************************************************************************************************
-*	函 数 名:	Menu_KeyProcess
-*
-*	函数功能:	按键菜单处理(50ms周期调用, 全程非阻塞)
-*
-*				KEY1: 上一页      KEY2: 下一页    KEY3: 切换工作模式
-*				KEY4: 电机自检(地图页: 保存地图到SD卡)
-*				长按: 地图页 KEY1/KEY2 = 视野缩小/放大, KEY4 = 恢复自动缩放
-*
-*	说    明:	CarKey_Poll() 只做一次非阻塞扫描, 事件从队列里取,
-*				不再有 "while(按下);" 那种会把主循环卡住的等待。
-*
-*************************************************************************************************/
+static void Menu_SetPage(uint8_t page)
+{
+    if (page >= PAGE_NUM) page = PAGE_HOME;
+    if (s_page != page) LCD_Clear();
+    if (page == PAGE_COMM && s_page != PAGE_COMM) s_commView = 0;
+    if (page == PAGE_MAP && s_page != PAGE_MAP) s_mapView = 0;
+    if (page == PAGE_LIDAR && s_page != PAGE_LIDAR) s_lidarView = 0;
+    s_page = page;
+}
+
+static void Menu_StepView(int direction)
+{
+    static const uint8_t sensorPages[] = { PAGE_LIDAR, PAGE_SENSOR };
+    static const uint8_t motionPages[] = { PAGE_MPU, PAGE_HMC, PAGE_GPS, PAGE_BD };
+    static const uint8_t systemPages[] = { PAGE_TF, PAGE_IO, PAGE_DEBUG };
+    const uint8_t *pages = 0;
+    uint8_t count = 0;
+    uint8_t i;
+
+    if (s_page == PAGE_LIDAR || s_page == PAGE_SENSOR)
+    {
+        pages = sensorPages;
+        count = sizeof(sensorPages);
+    }
+    else if (s_page == PAGE_MPU || s_page == PAGE_HMC || s_page == PAGE_GPS || s_page == PAGE_BD)
+    {
+        pages = motionPages;
+        count = sizeof(motionPages);
+    }
+    else if (s_page == PAGE_TF || s_page == PAGE_IO || s_page == PAGE_DEBUG)
+    {
+        pages = systemPages;
+        count = sizeof(systemPages);
+    }
+    if (!pages || count < 2) return;
+    for (i = 0; i < count; i++) if (pages[i] == s_page) break;
+    Menu_SetPage(pages[(i + count + direction) % count]);
+}
+
+static void Menu_HomeMove(int direction)
+{
+    s_homeSelection = (s_homeSelection + HOME_TILE_COUNT + direction) % HOME_TILE_COUNT;
+    if (s_homeSelection < s_homeOffset) s_homeOffset = s_homeSelection;
+    else if (s_homeSelection >= s_homeOffset + HOME_VISIBLE)
+        s_homeOffset = s_homeSelection - HOME_VISIBLE + 1;
+}
+
+static void Menu_SelectSpecial(int direction)
+{
+    int next = (int)g_task_lxp + direction;
+    int count = SpecialTask_GetCount();
+    if (next < 1) next = count;
+    if (next > count) next = 1;
+    SpecialTask_Select((uint8_t)next);
+}
+
 void Menu_KeyProcess(void)
 {
-	uint8_t key;
-	uint8_t ev;
+    uint8_t key;
+    uint8_t ev;
 
-	Menu_SelfTestTick();	// 电机自检状态机(非阻塞)
+    Menu_SelfTestTick();
+    /* CarKey_Poll() moved to SafetyTask (5 ms). Key sampling no longer depends
+     * on this task getting CPU, so a slow LCD page / a starved UI task can not
+     * swallow key presses any more. */
+    while ((ev = CarKey_GetEvent(&key)) != CAR_KEY_EVENT_NONE)
+    {
+        if (ev == CAR_KEY_EVENT_LONG)
+        {
+            if (key == CAR_KEY4)
+            {
+                /* 超级制动: 任意页面长按K4(3s)手动进入/退出 */
+                uint8_t brkOn = (uint8_t)!Car_SuperBrakeActive();
+                Car_SuperBrake(brkOn);
+                Buzzer_BeepAsync(brkOn ? 2600 : 1200, brkOn ? 300 : 150);
+                LCD_Clear();
+                printf("[BRK] super brake %s\r\n", brkOn ? "ON" : "OFF");
+            }
+            else if (key == CAR_KEY5)
+            {
+                Menu_SetPage(PAGE_HOME);
+            }
+            else if (s_page == PAGE_MAP)
+            {
+                if (key == CAR_KEY1 && s_mapView == 1) MapView_ZoomOut();
+                else if (key == CAR_KEY2 && s_mapView == 1) MapView_ZoomIn();
+                else if (key == CAR_KEY3 && s_mapView != 2)
+                {
+                    NavLog_Clear();
+                    MapView_NotifyCleared();
+                    LCD_Clear();
+                    printf("[MAP] track cleared\r\n");
+                }
+                Buzzer_BeepAsync(1800, 40);
+            }
+            else if (s_page == PAGE_LIDAR && (key == CAR_KEY1 || key == CAR_KEY2))
+            {
+                Lidar_AdjustMotorPwm(key == CAR_KEY1 ? -50 : 50);
+                Buzzer_BeepAsync(2200, 30);
+            }
+            continue;
+        }
+        if (ev != CAR_KEY_EVENT_PRESS) continue;
 
-	CarKey_Poll();
+        if (key == CAR_KEY5)
+        {
+            if (s_page == PAGE_SENSOR) Menu_SetPage(PAGE_LIDAR);
+            else if (s_page == PAGE_HMC || s_page == PAGE_GPS || s_page == PAGE_BD) Menu_SetPage(PAGE_MPU);
+            else if (s_page == PAGE_IO || s_page == PAGE_DEBUG) Menu_SetPage(PAGE_TF);
+            else Menu_SetPage(PAGE_HOME);
+            continue;
+        }
+        if (key == CAR_KEY3)
+        {
+            App_SwitchMode();
+            continue;
+        }
+        if (s_page == PAGE_HOME)
+        {
+            if (key == CAR_KEY1) Menu_HomeMove(-1);
+            else if (key == CAR_KEY2) Menu_HomeMove(1);
+            else if (key == CAR_KEY4) Menu_SetPage(s_homePages[s_homeSelection]);
+            continue;
+        }
 
-	while ((ev = CarKey_GetEvent(&key)) != CAR_KEY_EVENT_NONE)
-	{
-		/* --- 地图页的长按: 缩放/清空轨迹 --- */
-		if (s_page == PAGE_MAP && ev == CAR_KEY_EVENT_LONG)
-		{
-			switch (key)
-			{
-				case CAR_KEY1:	MapView_ZoomOut(); Buzzer_BeepAsync(2200, 30); break;
-				case CAR_KEY2:	MapView_ZoomIn();  Buzzer_BeepAsync(2200, 30); break;
-
-				case CAR_KEY4:	/* 清空当前轨迹并恢复自动缩放(重新开始画一张新图)。
-								 * 注意: 已经写进 TRACK.CSV 的历史数据不会被删除,
-								 * 只是RAM里的绘图轨迹清零。 */
-					NavLog_Clear();
-					MapView_NotifyCleared();
-					LCD_Clear();
-					Buzzer_BeepAsync(1800, 120);
-					printf("[MAP] track cleared\r\n");
-					break;
-
-				default: break;
-			}
-			continue;
-		}
-
-		if (ev != CAR_KEY_EVENT_PRESS) continue;	// 其余长按暂不使用
-
-		switch (key)
-		{
-			case CAR_KEY1:	// 上一页
-				s_page = (s_page == 0) ? (PAGE_NUM - 1) : (s_page - 1);
-				LCD_Clear();	// 换页清屏, 防止上一页内容残留
-				break;
-
-			case CAR_KEY2:	// 下一页
-				s_page = (s_page + 1) % PAGE_NUM;
-				LCD_Clear();
-				break;
-
-			case CAR_KEY3:	// 切换模式
-				App_SwitchMode();
-				break;
-
-			case CAR_KEY4:	// 地图页: 保存地图; 其它页: 电机自检
-				if (s_page == PAGE_MAP) Menu_MapSave();
-				else if (s_page == PAGE_TF) { NavLog_Sync(); Buzzer_BeepAsync(2400, 50); }
-				else                    Menu_SelfTestStart();
-				break;
-
-			default: break;
-		}
-	}
+        switch (key)
+        {
+            case CAR_KEY1:
+                if (s_page == PAGE_LIDAR)
+                {
+                    if (s_lidarView) { s_lidarView = 0; LCD_Clear(); }
+                    else Menu_SetPage(PAGE_SENSOR);
+                }
+                else if (s_page == PAGE_MAP) { s_mapView = (s_mapView + 2) % 3; LCD_Clear(); }
+                else if (s_page == PAGE_SPECIAL) Menu_SelectSpecial(-1);
+                else if (s_page == PAGE_COMM) s_commView = (s_commView + 2) % 3;
+                else Menu_StepView(-1);
+                break;
+            case CAR_KEY2:
+                if (s_page == PAGE_LIDAR)
+                {
+                    if (!s_lidarView) { s_lidarView = 1; LCD_Clear(); }
+                    else Menu_SetPage(PAGE_SENSOR);
+                }
+                else if (s_page == PAGE_MAP) { s_mapView = (s_mapView + 1) % 3; LCD_Clear(); }
+                else if (s_page == PAGE_SPECIAL) Menu_SelectSpecial(1);
+                else if (s_page == PAGE_COMM) s_commView = (s_commView + 1) % 3;
+                else Menu_StepView(1);
+                break;
+            case CAR_KEY4:
+                if (s_page == PAGE_MOTOR) Menu_SelfTestStart();
+                else if (s_page == PAGE_MAP && s_mapView == 2)
+                {
+                    NavLog_RequestNewTask();
+                    Buzzer_BeepAsync(2400, 50);
+                }
+                else if (s_page == PAGE_MAP) Menu_MapSave();
+                else if (s_page == PAGE_SPECIAL) SpecialTask_Start(g_task_lxp);
+                else if (s_page == PAGE_BD) s_bdSentence ^= 1;
+                else if (s_page == PAGE_TF)
+                {
+                    NavLog_Sync();
+                    Buzzer_BeepAsync(2400, 50);
+                }
+                else if (s_page == PAGE_LIDAR)
+                {
+                    Lidar_SetMotorEnabled(!Lidar_GetData()->motorOn);
+                    Buzzer_BeepAsync(2200, 40);
+                }
+                break;
+            default:
+                break;
+        }
+    }
 }
 
-/*************************************************************************************************
-*	函 数 名:	Menu_Refresh
-*
-*	函数功能:	LCD分页界面刷新(300ms周期调用)
-*
-*	说    明:	页眉显示 页码/页名/工作模式, 页脚显示按键提示
-*
-*************************************************************************************************/
+static void Menu_DrawSuperBrake(void)
+{
+    static uint8_t s_shown;
+    uint8_t on = Car_SuperBrakeActive();
+    if (on != s_shown)
+    {
+        /* 状态刚变化: 全屏重画一次, 防止横幅残留 */
+        s_shown = on;
+        LCD_Clear();
+        return;
+    }
+    if (!on) return;
+    LCD_SetColor(LCD_RED);
+    LCD_FillRect(0, 96, 240, 44);
+    Gui_Text(52, 100, "SUPER BRAKE", LCD_WHITE);
+    Gui_Text12(40, 120, "hold K4 3s to release", LCD_WHITE);
+}
+
+static void Menu_DrawHeader(void)
+{
+    const PushReturn_Status_TypeDef *push = PushReturn_GetStatus();
+    char value[24];
+    LCD_SetAsciiFont(&ASCII_Font16);
+    LCD_ClearRect(0, 0, 240, 18);
+    if (s_page == PAGE_LIDAR)
+    {
+        Gui_Text(4, 0, s_lidarView ? "LIDAR>PACKET" : "LIDAR>RADAR", LCD_CYAN);
+    }
+    else if (s_page == PAGE_MAP)
+    {
+        snprintf(value, sizeof(value), "MAP>TASK_%u", (unsigned)NavLog_GetTaskId());
+        Gui_Text(4, 0, value, LCD_CYAN);
+    }
+    else
+    {
+        Gui_Text(4, 0, s_page == PAGE_HOME ? "SMART CAR" : (char *)
+            ((const char *[]){ "HOME", "MOTOR", "X3PRO", "SENSOR", "MPU6050", "HMC5883L",
+                               "GPS", "BD RAW", "ESP32", "MAP", "TF CARD", "IO", "DEBUG", "SPECIAL" })[s_page], LCD_CYAN);
+    }
+    Gui_Text(104, 0, (char *)Menu_GetModeName(), LCD_YELLOW);
+    if (push->state == PUSH_RETURN_PUSHED) Gui_Text12(160, 4, "PUSH", LIGHT_YELLOW);
+    else if (push->state == PUSH_RETURN_RETURNING) Gui_Text12(160, 4, "RET", LIGHT_CYAN);
+    else if (push->state == PUSH_RETURN_CHECK || push->state == PUSH_RETURN_ABORT)
+        Gui_Text12(160, 4, "CHK", LIGHT_RED);
+    snprintf(value, sizeof(value), "%.1fV", SensorADC_GetVoltage(ADC_CH_POWER1));
+    Gui_Text(192, 0, value, LIGHT_GREEN);
+}
+
+static void Menu_DrawFooter(void)
+{
+    LCD_ClearRect(0, 222, 240, 18);
+    if (s_page == PAGE_HOME)
+        Gui_Text12(4, 226, "K1/2 Sel K4 Open K3 Mod hK4BRK", LIGHT_GREY);
+    else if (s_page == PAGE_MAP)
+        Gui_Text12(4, 226, s_mapView == 2 ? "K1/2 View  K4 New TASK  K5 Cancel" :
+                   (s_mapView ? "K1/2 View holdK1/2 Zoom K4 Save K5" :
+                    "K1/2 View K4 Save holdK3 Clr K5"), LIGHT_GREY);
+    else if (s_page == PAGE_LIDAR)
+        Gui_Text12(4, 226, "K1/2 View holdK1/2 PWM K4 Motor K5", LIGHT_GREY);
+    else if (s_page == PAGE_MOTOR)
+        Gui_Text12(4, 226, "K4 Self test  K3 Mode  K5 Back", LIGHT_GREY);
+    else if (s_page == PAGE_SPECIAL)
+        Gui_Text12(4, 226, "K1/2 Task  K4 Start/Restart  K5 Back", LIGHT_GREY);
+    else if (s_page == PAGE_COMM)
+        Gui_Text12(4, 226, "K1/2 Status/ESP/ARM  K5 Back", LIGHT_GREY);
+    else if (s_page == PAGE_BD)
+        Gui_Text12(4, 226, "K1/2 View  K4 GGA/RMC  K5 Back", LIGHT_GREY);
+    else
+        Gui_Text12(4, 226, "K1/2 View  K4 Action  K3 Mode  K5 Back", LIGHT_GREY);
+}
+
 void Menu_Refresh(void)
 {
-	/* 页眉: SmartCar 页码/总页数 页名 模式 */
-	LCD_SetAsciiFont(&ASCII_Font16);
-	LCD_SetColor(LCD_CYAN);
-	LCD_DisplayString(4, 0, "SmartCar");
-	LCD_DisplayNumber(76, 0, s_page + 1, 1);
-	LCD_DisplayString(84, 0, "/");
-	LCD_DisplayNumber(92, 0, PAGE_NUM, 2);
-	LCD_SetColor(LIGHT_GREEN);
-	LCD_DisplayString(108, 0, (char *)s_pageName[s_page]);
-	LCD_SetColor(LCD_YELLOW);
-	LCD_DisplayString(188, 0, (char *)s_modeName[g_mode]);
-
-	/* 页面内容 */
-	switch (s_page)
-	{
-		case PAGE_OVERVIEW: Menu_PageOverview(); break;
-		case PAGE_COMM:     Menu_PageComm(); break;
-		case PAGE_MOTOR:    Menu_PageMotor();    break;
-		case PAGE_SENSOR:   Menu_PageSensor();   break;
-		case PAGE_MPU:      Menu_PageMpu();      break;
-		case PAGE_GPS:      Menu_PageGps();      break;
-		case PAGE_IO:       Menu_PageIO();       break;
-		case PAGE_MAP:      Menu_PageMap();      break;
-		case PAGE_TF:       Menu_PageTf();       break;
-		case PAGE_DEBUG:    Menu_PageDebug();    break;
-		default:            s_page = PAGE_OVERVIEW; break;
-	}
-
-	/* 地图页自己画信息行和页脚(内容更合适), 其它页用通用页脚 */
-	if (s_page == PAGE_MAP) return;
-
-	/* 非地图页: 明确告诉地图模块"现在不可见"。
-	 * 换页时 Menu_KeyProcess 会 LCD_Clear(), 如果这里不通知,
-	 * 下次再进地图页时模块会以为画面还在而跳过重绘, 结果地图区域一片空白。 */
-	MapView_Refresh(0);
-
-	/* 页脚: 按键提示 */
-	LCD_SetColor(LIGHT_GREY);
-	LCD_SetAsciiFont(&ASCII_Font12);
-	LCD_DisplayString(4, 226, s_page == PAGE_TF ? "K1/2:Page K3:Mode K4:Sync" :
-		                     "K1:Prev K2:Next K3:Mode K4:Test");
+    Menu_DrawHeader();
+    if (s_page != PAGE_MAP) LCD_ClearRect(0, 18, 240, 204);
+    switch (s_page)
+    {
+        case PAGE_HOME:   Menu_PageHome(); break;
+        case PAGE_COMM:   Menu_PageComm(); break;
+        case PAGE_MOTOR:  Menu_PageMotor(); break;
+        case PAGE_LIDAR:  Menu_PageLidar(); break;
+        case PAGE_SENSOR: Menu_PageSensor(); break;
+        case PAGE_MPU:    Menu_PageMpu(); break;
+        case PAGE_HMC:    Menu_PageHmc(); break;
+        case PAGE_GPS:    Menu_PageGps(); break;
+        case PAGE_BD:     Menu_PageBd(); break;
+        case PAGE_IO:     Menu_PageIO(); break;
+        case PAGE_MAP:    Menu_PageMap(); break;
+        case PAGE_TF:     Menu_PageTf(); break;
+        case PAGE_DEBUG:  Menu_PageDebug(); break;
+        case PAGE_SPECIAL: Menu_PageSpecial(); break;
+        default:          Menu_SetPage(PAGE_HOME); break;
+    }
+    if (s_page != PAGE_MAP) MapView_Refresh(0);
+    Menu_DrawSuperBrake();
+    Menu_DrawFooter();
 }
 
-/*************************************************************************************************
-*	函 数 名:	Menu_MapSave
-*
-*	函数功能:	把当前轨迹地图渲染成BMP存到SD卡, 并把CSV刷盘
-*
-*	说    明:	地图页KEY4(短按)触发。会阻塞一两百毫秒(写约136KB), 属用户主动操作。
-*				保存结果用一条3秒的临时提示显示, 否则300ms后就被信息行覆盖掉了。
-*
-*************************************************************************************************/
 void Menu_MapSave(void)
 {
-	LCD_SetAsciiFont(&ASCII_Font12);
-	LCD_SetColor(LIGHT_YELLOW);
-	LCD_DisplayString(4, 212, "Saving map to SD...");
-
-	/* 【只挂请求】FatFs 不可重入, 真正的 f_open/f_write 由 LogTask 的
-	 * NavLog_Service() 执行; 保存结果从 NavLog_GetInfo() 的快照里读回来,
-	 * 在地图页信息行显示 3 秒(见 Menu_PageMap)。 */
-	NavLog_RequestSaveMap();
-	Buzzer_BeepAsync(2400, 40);
+    Gui_Text12(4, 212, "Saving map to SD...", LIGHT_YELLOW);
+    MiniMapStore_RetryCross();
+    NavLog_RequestSaveMap();
+    Buzzer_BeepAsync(2400, 40);
 }
 
+static void Menu_DrawIcon(uint8_t icon, uint16_t cx, uint16_t cy, uint32_t color)
+{
+    uint8_t i;
+    LCD_SetColor(color);
+    switch (icon)
+    {
+        case 0:
+            LCD_DrawRect(cx - 16, cy - 10, 32, 22);
+            LCD_DrawRect(cx - 10, cy - 16, 20, 8);
+            LCD_FillRect(cx - 20, cy - 8, 4, 8);
+            LCD_FillRect(cx + 16, cy - 8, 4, 8);
+            LCD_FillRect(cx - 20, cy + 6, 4, 8);
+            LCD_FillRect(cx + 16, cy + 6, 4, 8);
+            break;
+        case 1:
+            LCD_DrawCircle(cx, cy, 16);
+            LCD_DrawCircle(cx, cy, 7);
+            LCD_DrawLine(cx, cy, cx + 13, cy - 10);
+            break;
+        case 2:
+            LCD_DrawCircle(cx, cy, 17);
+            LCD_DrawLine(cx - 20, cy, cx + 20, cy);
+            LCD_DrawLine(cx, cy - 20, cx, cy + 20);
+            LCD_DrawLine(cx, cy, cx + 8, cy - 13);
+            break;
+        case 3:
+            LCD_DrawRect(cx - 17, cy - 16, 34, 32);
+            LCD_DrawLine_V(cx - 6, cy - 16, 32);
+            LCD_DrawLine_V(cx + 6, cy - 16, 32);
+            LCD_DrawLine(cx - 14, cy + 9, cx + 13, cy - 10);
+            break;
+        case 4:
+            for (i = 0; i < 4; i++) LCD_FillRect(cx - 18 + i * 10, cy + 12 - i * 8, 6, 5 + i * 8);
+            break;
+        case 5:
+            LCD_DrawRect(cx - 14, cy - 18, 28, 36);
+            LCD_DrawLine_H(cx - 7, cy - 11, 14);
+            LCD_DrawRect(cx - 8, cy + 1, 16, 10);
+            break;
+        default:
+            LCD_DrawLine(cx - 17, cy - 11, cx + 12, cy - 11);
+            LCD_DrawLine(cx + 12, cy - 11, cx + 4, cy - 18);
+            LCD_DrawLine(cx + 12, cy - 11, cx + 4, cy - 4);
+            LCD_DrawLine(cx + 17, cy + 12, cx - 12, cy + 12);
+            LCD_DrawLine(cx - 12, cy + 12, cx - 4, cy + 5);
+            LCD_DrawLine(cx - 12, cy + 12, cx - 4, cy + 19);
+            break;
+    }
+}
+
+static void Menu_PageHome(void)
+{
+    static const char *names[HOME_TILE_COUNT] = { "DRIVE", "LIDAR", "MOTION", "MAP", "ESP32", "SYSTEM", "SPECIAL" };
+    static const uint32_t colors[HOME_TILE_COUNT] = { LIGHT_GREEN, LIGHT_CYAN, LIGHT_MAGENTA, LCD_YELLOW, LIGHT_BLUE, LIGHT_GREY, LIGHT_RED };
+    uint8_t i;
+    uint8_t item;
+    uint16_t x;
+    uint16_t y;
+    char pushState[16];
+    const PushReturn_Status_TypeDef *push = PushReturn_GetStatus();
+    const SpecialTask_Status_TypeDef *special = SpecialTask_GetStatus();
+
+    LCD_SetAsciiFont(&ASCII_Font16);
+    Gui_Text(4, 22, "Smart Picking Car", LCD_WHITE);
+    if (Estop_IsActive())
+        Gui_Text(156, 22, "ESTOP", LIGHT_RED);
+    else if (special->active)
+    {
+        snprintf(pushState, sizeof(pushState), "T:%s", SpecialTask_GetStateName());
+        Gui_Text12(156, 24, pushState, special->state == TASK_STATE_ERROR ? LIGHT_RED :
+                   (special->state == TASK_STATE_RETURNING || special->state == TASK_STATE_FULL ?
+                    LIGHT_YELLOW : LIGHT_GREEN));
+    }
+    else
+    {
+        snprintf(pushState, sizeof(pushState), "P:%s", PushReturn_GetStateName(push->state));
+        Gui_Text12(156, 24, pushState,
+                   push->state == PUSH_RETURN_CHECK || push->state == PUSH_RETURN_ABORT ? LIGHT_RED :
+                   (push->state == PUSH_RETURN_DONE ? LIGHT_GREEN :
+                    (push->state == PUSH_RETURN_WAIT ? LIGHT_GREY : LIGHT_CYAN)));
+    }
+    Gui_Text12(212, 27, s_homeOffset ? "2/2" : "1/2", LIGHT_GREY);
+    for (i = 0; i < HOME_VISIBLE; i++)
+    {
+        item = s_homeOffset + i;
+        x = 4 + (i % 3) * 78;
+        y = 46 + (i / 3) * 84;
+        Gui_Box(x, y, 72, 76, item == s_homeSelection ? LCD_WHITE : DARK_GREY,
+                item == s_homeSelection ? DARK_BLUE : LCD_BLACK);
+        Menu_DrawIcon(item, x + 36, y + 26, colors[item]);
+        Gui_Text12(x + (72 - strlen(names[item]) * 6) / 2, y + 54, (char *)names[item],
+                   item == s_homeSelection ? LCD_WHITE : colors[item]);
+    }
+}
+
+static void Menu_PageMotor(void)
+{
+    static const char *position[4] = { "LF", "LR", "RF", "RR" };
+    const PushReturn_Status_TypeDef *push = PushReturn_GetStatus();
+    uint8_t i;
+    char line[48];
+
+    LCD_SetAsciiFont(&ASCII_Font16);
+    for (i = 0; i < MOTOR_NUM; i++)
+    {
+        uint16_t y = 26 + i * 44;
+        int32_t feedback = Car_GetSpeed(i);
+        if (feedback < 0) feedback = -feedback;
+        snprintf(line, sizeof(line), "M%d %s T%d F%d", i + 1, position[i], Car_GetTarget(i), Car_GetSpeed(i));
+        Gui_Text(4, y, line, LCD_WHITE);
+        Gui_Bar(4, y + 19, 142, 12, feedback, 100, LIGHT_CYAN);
+        snprintf(line, sizeof(line), "P:%d", Motor_GetPwm(i));
+        Gui_Text12(158, y + 18, line, LIGHT_YELLOW);
+    }
+    snprintf(line, sizeof(line), "Push:%s D:%ucm E:%lu", PushReturn_GetStateName(push->state),
+             (unsigned)(push->distanceCm + 0.5f), (unsigned long)push->errorTicks);
+    Gui_Text12(4, 192, line, push->state == PUSH_RETURN_CHECK || push->state == PUSH_RETURN_ABORT ?
+               LIGHT_RED : (push->state == PUSH_RETURN_DONE ? LIGHT_GREEN : LIGHT_CYAN));
+    snprintf(line, sizeof(line), "%s:%s T%u C%u", PushReturn_GetStateName(push->state),
+             PushReturn_GetReasonName(push->reason), push->triggers, push->completions);
+    Gui_Text12(4, 204, line, LIGHT_GREY);
+}
+
+static void Menu_PageLidarPacket(void)
+{
+    Lidar_DataTypeDef *lidar = Lidar_GetData();
+    char line[96];
+    char raw[25];
+    uint8_t count = lidar->rxBytes >= 8 ? 8 : (uint8_t)lidar->rxBytes;
+    uint8_t start = lidar->rxBytes >= 8 ? lidar->lastRxIndex : 0;
+    uint8_t i;
+
+    for (i = 0; i < count; i++)
+        snprintf(&raw[i * 3], 4, "%02X ", lidar->lastRx[(start + i) & 0x07u]);
+    raw[count * 3] = 0;
+
+    Gui_Text12(4, 24, "USART3 115200 8N1 DMA1024", LIGHT_CYAN);
+    if (lidar->rxBytes)
+        snprintf(line, sizeof(line), "RX:%lu B  Age:%lu ms", (unsigned long)lidar->rxBytes,
+                 (unsigned long)(Get_Ms() - lidar->lastRxMs));
+    else
+        snprintf(line, sizeof(line), "RX:0 B  no serial data");
+    Gui_Text12(4, 42, line, lidar->rxBytes ? LIGHT_GREEN : LIGHT_RED);
+    snprintf(line, sizeof(line), "Packet:%lu  Error:%lu",
+             (unsigned long)lidar->packets, (unsigned long)lidar->errors);
+    Gui_Text12(4, 60, line, lidar->errors ? LIGHT_YELLOW : LCD_WHITE);
+    snprintf(line, sizeof(line), "Node:%lu  Scan:%lu",
+             (unsigned long)lidar->nodes, (unsigned long)lidar->scans);
+    Gui_Text12(4, 78, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Points:%u  RPM:%u", lidar->points, lidar->rpm);
+    Gui_Text12(4, 96, line, LCD_WHITE);
+    if (lidar->lastLsn)
+        snprintf(line, sizeof(line), "CT:%02X  LSN:%u", lidar->lastCt, lidar->lastLsn);
+    else
+        snprintf(line, sizeof(line), "CT:--  LSN:--");
+    Gui_Text12(4, 114, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "FSA:%04X  LSA:%04X", lidar->lastFsa, lidar->lastLsa);
+    Gui_Text12(4, 132, line, LCD_WHITE);
+    if (lidar->lastLsn)
+        snprintf(line, sizeof(line), "CS:%04X/%04X %s", lidar->lastChecksum,
+                 lidar->lastCalculated, lidar->lastPacketOk ? "OK" : "BAD");
+    else
+        snprintf(line, sizeof(line), "CS: waiting complete packet");
+    Gui_Text12(4, 150, line, lidar->lastLsn && !lidar->lastPacketOk ? LIGHT_RED : LCD_WHITE);
+    snprintf(line, sizeof(line), "Raw:%s", raw);
+    Gui_Text12(4, 168, line, LIGHT_CYAN);
+    Gui_Text12(4, 186, "5V supply, TX->PD9, common GND", LIGHT_GREY);
+    if (!lidar->rxBytes)
+        Gui_Text12(4, 202, "No RX: check power, GND and TX->PD9", LIGHT_RED);
+    else if (!lidar->packets)
+        Gui_Text12(4, 202, "RX only: check 115200 and 55AA frames", LIGHT_YELLOW);
+    else if (!lidar->lastPacketOk)
+        Gui_Text12(4, 202, "Last packet checksum BAD", LIGHT_RED);
+    else if (!lidar->online)
+        Gui_Text12(4, 202, "Packet timeout; check motor and stream", LIGHT_YELLOW);
+    else
+        Gui_Text12(4, 202, "55AA packets OK; walls->current map", LIGHT_GREEN);
+}
+
+static void Menu_PageLidar(void)
+{
+    Lidar_DataTypeDef *lidar = Lidar_GetData();
+    uint16_t angle;
+    char line[64];
+    const uint16_t cx = 78;
+    const uint16_t cy = 106;
+
+    if (s_lidarView) { Menu_PageLidarPacket(); return; }
+
+    LCD_SetColor(DARK_GREY);
+    LCD_DrawCircle(cx, cy, 64);
+    LCD_DrawCircle(cx, cy, 42);
+    LCD_DrawCircle(cx, cy, 21);
+    LCD_DrawLine_H(cx - 64, cy, 128);
+    LCD_DrawLine_V(cx, cy - 64, 128);
+    for (angle = 0; angle < 360; angle += 3)
+    {
+        uint16_t distance = lidar->distanceMm[angle];
+        uint16_t radius;
+        uint16_t x;
+        uint16_t y;
+        float radians;
+        if (!distance) continue;
+        if (distance > 4000) distance = 4000;
+        radius = (uint16_t)(8 + (uint32_t)distance * 56 / 4000);
+        radians = angle * 0.01745329252f;
+        x = (uint16_t)(cx + (int16_t)(sinf(radians) * radius));
+        y = (uint16_t)(cy - (int16_t)(cosf(radians) * radius));
+        LCD_DrawPoint(x, y, distance < 600 ? LIGHT_RED : LIGHT_GREEN);
+    }
+    Gui_Text12(66, 34, "F", LIGHT_GREY);
+    snprintf(line, sizeof(line), "MASK %u-%u", LIDAR_ARM_MASK_START_DEG, LIDAR_ARM_MASK_END_DEG);
+    Gui_Text12(48, 202, line, LIGHT_YELLOW);
+
+    LCD_SetAsciiFont(&ASCII_Font16);
+    Gui_Text(150, 28, "X3Pro", LIGHT_CYAN);
+    Gui_Text(200, 28, lidar->online ? "ON" : "OFF", lidar->online ? LIGHT_GREEN : LIGHT_RED);
+    Gui_Text12(150, 46, "115200 8N1", LIGHT_GREY);
+    snprintf(line, sizeof(line), "RPM:%u", lidar->rpm);
+    Gui_Text12(150, 62, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Pts:%u", lidar->points);
+    Gui_Text12(150, 78, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Pkt:%lu", (unsigned long)lidar->packets);
+    Gui_Text12(150, 94, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Err:%lu", (unsigned long)lidar->errors);
+    Gui_Text12(150, 110, line, lidar->errors ? LIGHT_YELLOW : LCD_WHITE);
+    snprintf(line, sizeof(line), "PWM:%u%%", lidar->motorPwm / 10);
+    Gui_Text12(150, 132, line, LIGHT_YELLOW);
+    Gui_Bar(150, 150, 80, 12, lidar->motorOn ? lidar->motorPwm : 0, 1000, LIGHT_YELLOW);
+    Gui_Text12(150, 174, lidar->motorOn ? "MOTOR RUN" : "MOTOR STOP", LIGHT_CYAN);
+    snprintf(line, sizeof(line), "F:%u L:%u R:%u B:%u cm", Lidar_GetMinDistance(0, 20) / 10,
+             Lidar_GetMinDistance(90, 20) / 10, Lidar_GetMinDistance(270, 20) / 10,
+             Lidar_GetMinDistance(180, 20) / 10);
+    Gui_Text12(4, 188, line, LIGHT_YELLOW);
+}
+
+static void Menu_PageSensor(void)
+{
+    char line[48];
+    LCD_SetAsciiFont(&ASCII_Font16);
+    Gui_Text(4, 26, "Front ultrasonic", LIGHT_CYAN);
+    snprintf(line, sizeof(line), "%.0f cm", g_distFixed);
+    Gui_Text(164, 26, line, LCD_WHITE);
+    Gui_Bar(4, 44, 226, 12, (int32_t)g_distFixed, 300, LIGHT_CYAN);
+    Gui_Text(4, 66, "Radar ultrasonic", LIGHT_CYAN);
+    snprintf(line, sizeof(line), "%.0f cm", g_distRadar);
+    Gui_Text(164, 66, line, LCD_WHITE);
+    Gui_Bar(4, 84, 226, 12, (int32_t)g_distRadar, 300, LIGHT_CYAN);
+
+    snprintf(line, sizeof(line), "PWR1 %.2fV   PWR2 %.2fV", SensorADC_GetVoltage(ADC_CH_POWER1),
+             SensorADC_GetVoltage(ADC_CH_POWER2));
+    Gui_Text12(4, 110, line, LIGHT_GREEN);
+    Gui_Bar(4, 128, 226, 12, (int32_t)(SensorADC_GetVoltage(ADC_CH_POWER1) * 100), 1500, LIGHT_GREEN);
+    snprintf(line, sizeof(line), "Light %u  %.2fV", SensorADC_GetRaw(ADC_CH_LIGHT),
+             SensorADC_GetVoltage(ADC_CH_LIGHT));
+    Gui_Text12(4, 150, line, LIGHT_YELLOW);
+    Gui_Bar(4, 166, 226, 10, SensorADC_GetRaw(ADC_CH_LIGHT), 4095, LIGHT_YELLOW);
+    snprintf(line, sizeof(line), "Humi  %u  %.2fV", SensorADC_GetRaw(ADC_CH_HUMIDITY),
+             SensorADC_GetVoltage(ADC_CH_HUMIDITY));
+    Gui_Text12(4, 184, line, LIGHT_MAGENTA);
+    Gui_Bar(4, 200, 226, 10, SensorADC_GetRaw(ADC_CH_HUMIDITY), 4095, LIGHT_MAGENTA);
+}
+
+static void Menu_PageMpu(void)
+{
+    float acc[3];
+    float gyro[3];
+    float gyroZ;
+    char line[48];
+    uint8_t i;
+
+    LCD_SetAsciiFont(&ASCII_Font16);
+    if (!g_mpuOK)
+    {
+        Gui_Text(4, 28, "MPU6050: NOT FOUND", LIGHT_RED);
+        return;
+    }
+    acc[0] = g_mpu.accXms;
+    acc[1] = g_mpu.accYms;
+    acc[2] = g_mpu.accZms;
+    acc[LOC_ACC_AXIS] -= Location_GetAccBias();
+    gyro[0] = g_mpu.gyroXds;
+    gyro[1] = g_mpu.gyroYds;
+    gyro[2] = g_mpu.gyroZds;
+    gyroZ = gyro[2] - Location_GetGyroBias();
+    for (i = 0; i < 3; i++)
+    {
+        uint16_t y = 26 + i * 36;
+        float value = acc[i] < 0 ? -acc[i] : acc[i];
+        snprintf(line, sizeof(line), "A%c %+6.2f m/s2", 'X' + i, acc[i]);
+        Gui_Text12(4, y, line, LIGHT_MAGENTA);
+        Gui_Bar(4, y + 15, 226, 10, (int32_t)(value * 100), 2000, LIGHT_MAGENTA);
+    }
+    for (i = 0; i < 3; i++)
+    {
+        uint16_t y = 136 + i * 24;
+        float value = i == 2 ? gyroZ : gyro[i];
+        if (value < 0) value = -value;
+        snprintf(line, sizeof(line), "G%c %+6.1f dps", 'X' + i, i == 2 ? gyroZ : gyro[i]);
+        Gui_Text12(4, y, line, LIGHT_CYAN);
+        Gui_Bar(122, y + 2, 108, 9, (int32_t)(value * 10), 2500, LIGHT_CYAN);
+    }
+    snprintf(line, sizeof(line), "Zero:%s Bias:%.2f Noise:%.2f",
+             Location_IsCalibrated() ? "OK" : "FAIL", Location_GetGyroBias(), Location_GetGyroNoise());
+    Gui_Text12(4, 208, line, Location_IsCalibrated() ? LIGHT_GREEN : LIGHT_RED);
+}
+
+static void Menu_PageHmc(void)
+{
+    HMC5883L_DataTypeDef *hmc = HMC5883L_GetData();
+    char line[44];
+    float radians = hmc->heading * 0.01745329252f;
+    uint16_t cx = 76;
+    uint16_t cy = 108;
+    uint16_t x = (uint16_t)(cx + (int16_t)(sinf(radians) * 48));
+    uint16_t y = (uint16_t)(cy - (int16_t)(cosf(radians) * 48));
+
+    LCD_SetColor(hmc->online ? LIGHT_CYAN : DARK_GREY);
+    LCD_DrawCircle(cx, cy, 62);
+    LCD_DrawCircle(cx, cy, 4);
+    LCD_DrawLine(cx, cy, x, y);
+    LCD_SetColor(LIGHT_RED);
+    LCD_FillCircle(x, y, 3);
+    Gui_Text12(70, 36, "N", LIGHT_RED);
+    Gui_Text12(70, 174, "S", LIGHT_GREY);
+    Gui_Text12(8, 102, "W", LIGHT_GREY);
+    Gui_Text12(136, 102, "E", LIGHT_GREY);
+
+    Gui_Text(158, 30, hmc->online ? "ONLINE" : "OFFLINE", hmc->online ? LIGHT_GREEN : LIGHT_RED);
+    snprintf(line, sizeof(line), "%.1f deg", hmc->heading);
+    Gui_Text(150, 54, line, LCD_YELLOW);
+    snprintf(line, sizeof(line), "X:%.1f", hmc->xuT);
+    Gui_Text12(150, 84, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Y:%.1f", hmc->yuT);
+    Gui_Text12(150, 104, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Z:%.1f uT", hmc->zuT);
+    Gui_Text12(150, 124, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Samples:%lu", (unsigned long)hmc->samples);
+    Gui_Text12(150, 150, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "Errors:%lu", (unsigned long)hmc->errors);
+    Gui_Text12(150, 170, line, LIGHT_CYAN);
+    Gui_Text12(4, 198, "Keep level; calibrate away from metal", LIGHT_GREY);
+}
+
+static void Menu_PageGps(void)
+{
+    Location_DataTypeDef *loc = Location_GetData();
+    GPS_DataTypeDef *gps = GPS_GetData();
+    char line[56];
+    uint8_t i;
+
+    LCD_SetAsciiFont(&ASCII_Font16);
+    Gui_Text(4, 26, (char *)Location_GetSourceName(), LIGHT_YELLOW);
+    snprintf(line, sizeof(line), "Sats:%u  Fix:%u HDOP:%.1f", loc->satellites, gps->fixQuality, gps->hdop);
+    Gui_Text12(62, 28, line, LCD_WHITE);
+    for (i = 0; i < 12; i++)
+    {
+        LCD_SetColor(i < loc->satellites ? LIGHT_GREEN : DARK_GREY);
+        LCD_FillRect(4 + i * 19, 52 + (11 - i) / 3, 14, 12 + i / 3);
+    }
+    snprintf(line, sizeof(line), "Lat: %.6f", loc->latitude);
+    Gui_Text(4, 82, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Lon: %.6f", loc->longitude);
+    Gui_Text(4, 104, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Speed : %.1f km/h", loc->speedKmh);
+    Gui_Text12(4, 132, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "Course: %.1f deg", loc->course);
+    Gui_Text12(4, 152, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "Heading:%.1f deg", loc->heading);
+    Gui_Text12(4, 172, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "UTC %02u:%02u:%02u  RMC:%lu Drop:%lu", gps->hour, gps->minute,
+             gps->second, (unsigned long)GPS_GetRmcCount(), (unsigned long)GPS_GetQueueDropped());
+    Gui_Text12(4, 196, line, LIGHT_GREY);
+}
+
+static const char *Menu_BdFixName(uint8_t fix)
+{
+    static const char *const names[] = { "NO FIX", "SINGLE", "DGPS", "PPS", "RTK FIX", "RTK FLOAT", "DEAD" };
+    return fix <= 6 ? names[fix] : "UNKNOWN";
+}
+
+static void Menu_BdNmeaLine(const char *text, uint8_t offset, uint16_t y)
+{
+    char part[39];
+    uint8_t length;
+    uint8_t count;
+    if (!text || !*text)
+    {
+        if (!offset) Gui_Text12(4, y, "(none)", LIGHT_GREY);
+        return;
+    }
+    length = (uint8_t)strlen(text);
+    if (offset >= length) return;
+    count = length - offset;
+    if (count > 38) count = 38;
+    memcpy(part, text + offset, count);
+    part[count] = 0;
+    Gui_Text12(4, y, part, LCD_WHITE);
+}
+
+static void Menu_PageBd(void)
+{
+    GPS_DataTypeDef *gps = GPS_GetData();
+    const char *sentence = s_bdSentence ? GPS_GetLastRMC() : GPS_GetLastGGA();
+    char line[64];
+
+    Gui_Text12(4, 26, "MODULE USART6 115200 8N1", LIGHT_CYAN);
+    snprintf(line, sizeof(line), "ID:%s", GPS_GetTalker());
+    Gui_Text12(188, 26, line, LIGHT_YELLOW);
+    snprintf(line, sizeof(line), "Fix:%s(%u) SV:%u HDOP:%.1f", Menu_BdFixName(gps->fixQuality),
+             gps->fixQuality, gps->satellites, gps->hdop);
+    Gui_Text12(4, 46, line, gps->valid ? LIGHT_GREEN : LIGHT_RED);
+    snprintf(line, sizeof(line), "Lat: %.7f", gps->latE7 / 10000000.0);
+    Gui_Text12(4, 64, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Lon: %.7f", gps->lonE7 / 10000000.0);
+    Gui_Text12(4, 82, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Alt:%.1fm Speed:%.2fkm/h", gps->altitude, gps->speedKmh);
+    Gui_Text12(4, 100, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "Course:%.1f deg", gps->course);
+    Gui_Text12(4, 118, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "UTC %02u:%02u:%02u %04u-%02u-%02u", gps->hour, gps->minute,
+             gps->second, gps->year, gps->month, gps->day);
+    Gui_Text12(4, 134, line, LCD_WHITE);
+    snprintf(line, sizeof(line), s_bdSentence ? "RMC #%lu  K4:show GGA" : "GGA #%lu  K4:show RMC",
+             (unsigned long)(s_bdSentence ? GPS_GetRmcCount() : GPS_GetGgaCount()));
+    Gui_Text12(4, 150, line, LIGHT_YELLOW);
+    Menu_BdNmeaLine(sentence, 0, 164);
+    Menu_BdNmeaLine(sentence, 38, 178);
+    Menu_BdNmeaLine(sentence, 76, 192);
+    snprintf(line, sizeof(line), "%s:%lu Bad:%lu Drop:%lu", s_bdSentence ? "GGA" : "RMC",
+             (unsigned long)(s_bdSentence ? GPS_GetGgaCount() : GPS_GetRmcCount()),
+             (unsigned long)GPS_GetChecksumErrors(), (unsigned long)GPS_GetQueueDropped());
+    Gui_Text12(4, 210, line, LIGHT_GREY);
+}
+
+static void Menu_CommTabs(void)
+{
+    static const char *const names[3] = { "STATUS", "ESP DATA", "ARM DATA" };
+    uint8_t i;
+    for (i = 0; i < 3; i++)
+    {
+        Gui_Box(4 + i * 80, 24, 72, 20, s_commView == i ? LIGHT_CYAN : DARK_GREY,
+                s_commView == i ? DARK_BLUE : 0);
+        Gui_Text12(10 + i * 80, 29, (char *)names[i], s_commView == i ? LIGHT_YELLOW : LIGHT_GREY);
+    }
+}
+
+static void Menu_CommTrace(uint8_t esp, uint8_t tx, uint16_t y)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    uint8_t bytes[24];
+    uint8_t count = esp ? BT_CopyTrace(tx, bytes, sizeof(bytes)) : ArmLink_CopyTrace(tx, bytes, sizeof(bytes));
+    uint8_t row;
+
+    for (row = 0; row < 3; row++)
+    {
+        char line[33];
+        uint8_t n = count > row * 8 ? count - row * 8 : 0;
+        uint8_t i;
+        uint8_t pos = 0;
+        if (n > 8) n = 8;
+        if (!n)
+        {
+            if (!row) Gui_Text12(4, y, "(none)", LIGHT_GREY);
+            return;
+        }
+        for (i = 0; i < 8; i++)
+        {
+            if (i < n)
+            {
+                uint8_t b = bytes[row * 8 + i];
+                line[pos++] = hex[b >> 4];
+                line[pos++] = hex[b & 0x0F];
+            }
+            else
+            {
+                line[pos++] = ' ';
+                line[pos++] = ' ';
+            }
+            line[pos++] = ' ';
+        }
+        for (i = 0; i < 8; i++)
+        {
+            uint8_t b = i < n ? bytes[row * 8 + i] : ' ';
+            line[pos++] = (b >= 32 && b <= 126) ? (char)b : '.';
+        }
+        line[pos] = 0;
+        Gui_Text12(4, y + row * 14, line, tx ? LIGHT_CYAN : LCD_WHITE);
+    }
+}
 
 static void Menu_PageComm(void)
 {
     UARTHost_Status_TypeDef *host = UARTHost_GetStatus();
-    LCD_SetAsciiFont(&ASCII_Font16);
-    LCD_SetColor(LIGHT_CYAN);
-    LCD_DisplayString(4, 24, "ESP32  UART2  115200");
-    LCD_DisplayString(4, 46, "RX lines:"); LCD_DisplayNumber(84, 46, host->rxLines, 6);
-    LCD_DisplayString(4, 66, "TX telemetry:"); LCD_DisplayNumber(116, 66, host->txTelemetry, 6);
-    LCD_DisplayString(4, 86, "Commands:"); LCD_DisplayNumber(84, 86, host->rxCommands, 5);
-    LCD_DisplayString(140, 86, "Err:"); LCD_DisplayNumber(180, 86, host->rxErrors, 4);
-    LCD_SetColor(LIGHT_YELLOW);
-    LCD_DisplayString(4, 112, "Last RX:");
-    LCD_SetAsciiFont(&ASCII_Font12);
-    LCD_SetColor(LCD_WHITE);
-    LCD_DisplayString(4, 132, host->lastRx[0] ? host->lastRx : "(none)");
-    LCD_SetColor(LIGHT_YELLOW);
-    LCD_DisplayString(4, 152, "Last TX:");
-    LCD_SetColor(LCD_WHITE);
-    LCD_DisplayString(4, 172, host->lastTx[0] ? host->lastTx : "(none)");
-    LCD_SetColor(LIGHT_GREY);
-    LCD_DisplayString(4, 198, "BT / WiFi / voice -> Command_Exec");
+    ArmLink_Status_TypeDef *arm = ArmLink_GetStatus();
+    const PickTask_Status_TypeDef *pick = PickTask_GetStatus();
+    BT_Status_TypeDef *bt = BT_GetStatus();
+    char line[64];
+
+    Menu_CommTabs();
+    if (s_commView == 1)
+    {
+        LanyaCon_DataTypeDef *remote = LanyaCon_GetData();
+        snprintf(line, sizeof(line), "RX bytes:%lu  dropped:%lu",
+                 (unsigned long)bt->rxBytes, (unsigned long)bt->rxDropped);
+        Gui_Text12(4, 50, line, LCD_WHITE);
+        snprintf(line, sizeof(line), "Joy X:%u Y:%u Key:%u", remote->x, remote->y, remote->button);
+        Gui_Text12(4, 66, line, LIGHT_YELLOW);
+        Gui_Text12(4, 82, "RX latest 24: HEX + ASCII", LIGHT_YELLOW);
+        Menu_CommTrace(1, 0, 96);
+        snprintf(line, sizeof(line), "TX bytes:%lu  latest 24", (unsigned long)bt->txBytes);
+        Gui_Text12(4, 140, line, LCD_WHITE);
+        Menu_CommTrace(1, 1, 154);
+        snprintf(line, sizeof(line), "S:%s R:%lu E:%lu", LanyaCon_GetResultName(),
+                 (unsigned long)remote->frames, (unsigned long)remote->errors);
+        Gui_Text12(4, 196, line, LIGHT_YELLOW);
+        snprintf(line, sizeof(line), "Lines:%lu Cmd:%lu Fr:%lu FE:%lu", (unsigned long)host->rxLines,
+                 (unsigned long)host->rxCommands, (unsigned long)host->rxFrames,
+                 (unsigned long)host->rxFrameErrors);
+        Gui_Text12(4, 210, line, LIGHT_GREY);
+        return;
+    }
+    if (s_commView == 2)
+    {
+        snprintf(line, sizeof(line), "ARM %s RX:%lu Drop:%lu", ArmLink_GetStateName(),
+                 (unsigned long)arm->rxBytes, (unsigned long)arm->rxDropped);
+        Gui_Text12(4, 50, line, arm->online ? LIGHT_GREEN : LIGHT_RED);
+        Gui_Text12(4, 68, "RX latest 24: HEX + ASCII", LIGHT_YELLOW);
+        Menu_CommTrace(0, 0, 84);
+        snprintf(line, sizeof(line), "TX task bytes:%lu frames:%lu", (unsigned long)arm->txBytes,
+                 (unsigned long)arm->txFrames);
+        Gui_Text12(4, 134, line, LCD_WHITE);
+        snprintf(line, sizeof(line), "A5 X:%u Y:%u KEY:%02X", arm->lastX,
+                 arm->lastY, arm->lastKey);
+        Gui_Text12(4, 150, line, LIGHT_YELLOW);
+        Menu_CommTrace(0, 1, 166);
+        snprintf(line, sizeof(line), "ACK:%lu STP:%lu RX:%lu Bad:%lu RET:%u MOT:%u",
+                 (unsigned long)arm->ackFrames, (unsigned long)arm->stoppedFrames,
+                 (unsigned long)arm->rxFrames,
+                 (unsigned long)(arm->frameErrors + arm->timeouts),
+                 arm->returnLatched, arm->motionActive);
+        Gui_Text12(4, 196, line, LIGHT_CYAN);
+        snprintf(line, sizeof(line), "PICK:%s %u/%u F:%u Act:%u", PickTask_GetStateName(),
+                 pick->done, pick->nums, pick->armFlags, pick->active);
+        Gui_Text12(4, 210, line, pick->state == PICK_STATE_ERROR ? LIGHT_RED : LIGHT_GREEN);
+        return;
+    }
+
+    Gui_Text12(4, 50, "ESP32 USART2 115200 8N1", LIGHT_CYAN);
+    Gui_Box(4, 70, 70, 26, host->wifi ? LIGHT_GREEN : DARK_GREY, 0);
+    Gui_Text12(12, 77, host->wifi ? "WiFi ON" : "WiFi -", LIGHT_GREEN);
+    Gui_Box(84, 70, 70, 26, host->bluetooth ? LIGHT_GREEN : DARK_GREY, 0);
+    Gui_Text12(92, 77, host->bluetooth ? "BT ON" : "BT -", LIGHT_GREEN);
+    Gui_Box(164, 70, 70, 26, host->voice ? LIGHT_GREEN : DARK_GREY, 0);
+    Gui_Text12(172, 77, host->voice ? "VOICE" : "VOICE-", LIGHT_GREEN);
+    snprintf(line, sizeof(line), "Byte RX:%lu TX:%lu Drop:%lu", (unsigned long)bt->rxBytes,
+             (unsigned long)bt->txBytes, (unsigned long)bt->rxDropped);
+    Gui_Text12(4, 102, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Lines:%lu Cmd:%lu Err:%lu", (unsigned long)host->rxLines,
+             (unsigned long)host->rxCommands, (unsigned long)host->rxErrors);
+    Gui_Text12(4, 118, line, LCD_WHITE);
+    Gui_Text12(4, 140, "Last text RX:", LIGHT_YELLOW);
+    Gui_Clipped(4, 156, host->lastRx[0] ? host->lastRx : "(none)", 36, LCD_WHITE);
+    Gui_Text12(4, 176, "Last text TX:", LIGHT_YELLOW);
+    Gui_Clipped(4, 192, host->lastTx[0] ? host->lastTx : "(none)", 36, LCD_WHITE);
+    snprintf(line, sizeof(line), "ARM:%s RX:%lu ACK:%lu PICK:%s %u/%u", ArmLink_GetStateName(),
+             (unsigned long)arm->rxFrames, (unsigned long)arm->ackFrames,
+             PickTask_GetStateName(), pick->done, pick->nums);
+    Gui_Text12(4, 210, line, arm->online ? LIGHT_CYAN : LIGHT_RED);
 }
 
 static void Menu_PageTf(void)
 {
-	/* 【只读快照】f_stat/f_getfree 都在 LogTask 里做, 这里只挂一个刷新请求 */
-	const NavLog_Info_TypeDef *info = NavLog_GetInfo();
+    const NavLog_Info_TypeDef *info = NavLog_GetInfo();
+    char line[56];
 
-	NavLog_RequestSdInfo();
+    NavLog_RequestSdInfo();
+    Gui_Box(4, 28, 54, 66, info->sdOk ? LIGHT_GREEN : LIGHT_RED, 0);
+    Gui_Text12(14, 42, "TF", LCD_WHITE);
+    Gui_Text12(12, 62, "CARD", LCD_WHITE);
+    Gui_Text(70, 30, (char *)NavLog_GetStateName(), info->sdOk ? LIGHT_GREEN : LIGHT_RED);
+    snprintf(line, sizeof(line), "Free: %lu MB", (unsigned long)info->freeMb);
+    Gui_Text(70, 56, line, LCD_WHITE);
+    Gui_Bar(70, 80, 160, 12, info->freeMb, 32768, LIGHT_GREEN);
+    snprintf(line, sizeof(line), "TRACK.CSV %lu B", (unsigned long)info->csvSize);
+    Gui_Text12(4, 110, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "CUR BMP   %lu B", (unsigned long)info->bmpSize);
+    Gui_Text12(4, 132, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "MINIMAP   %lu B", (unsigned long)info->mapSize);
+    Gui_Text12(4, 154, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "Track:%u Rejected:%u", info->points, info->rejected);
+    Gui_Text12(4, 182, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Distance: %.1f m   K4: Sync card", info->distanceM);
+    Gui_Text12(4, 202, line, LIGHT_YELLOW);
+}
 
-	LCD_SetAsciiFont(&ASCII_Font16);
-	LCD_SetColor(info->sdOk ? LIGHT_GREEN : LIGHT_RED);
-	LCD_DisplayString(4, 24, "TF card:");
-	LCD_DisplayString(84, 24, (char *)NavLog_GetStateName());
-	LCD_SetColor(LCD_WHITE);
-	LCD_DisplayString(4, 50, "Free:");
-	LCD_DisplayNumber(60, 50, info->freeMb, 5);
-	LCD_DisplayString(116, 50, "MB");
-	LCD_DisplayString(4, 74, "TRACK.CSV:");
-	LCD_DisplayNumber(100, 74, info->csvSize, 8);
-	LCD_DisplayString(4, 96, "MAP.BMP  :");
-	LCD_DisplayNumber(100, 96, info->bmpSize, 8);
-	LCD_DisplayString(4, 118, "MAP.BIN  :");
-	LCD_DisplayNumber(100, 118, info->mapSize, 8);
-	LCD_SetColor(LIGHT_CYAN);
-	LCD_DisplayString(4, 146, "Track points:");
-	LCD_DisplayNumber(116, 146, info->points, 5);
-	LCD_DisplayString(4, 168, "Rejected:");
-	LCD_DisplayNumber(84, 168, info->rejected, 5);
-	LCD_DisplayString(4, 190, "Distance:");
-	LCD_DisplayDecimals(84, 190, info->distanceM, 6, 1);
+static void Menu_PageIO(void)
+{
+    uint8_t i;
+    char line[32];
+    for (i = 0; i < CAR_KEY_NUM; i++)
+    {
+        uint16_t x = 4 + (i % 3) * 78;
+        uint16_t y = 28 + (i / 3) * 44;
+        uint8_t down = CarKey_GetState(CAR_KEY1 + i);
+        Gui_Box(x, y, 70, 34, down ? LIGHT_YELLOW : DARK_GREY, down ? DARK_YELLOW : 0);
+        snprintf(line, sizeof(line), "K%u %s", i + 1, down ? "DOWN" : "UP");
+        Gui_Text12(x + 6, y + 10, line, down ? LCD_YELLOW : LCD_WHITE);
+    }
+    for (i = 0; i < CAR_LED_NUM; i++)
+    {
+        uint16_t x = 4 + i * 58;
+        uint8_t on = CarLED_Get(i);
+        LCD_SetColor(on ? LIGHT_GREEN : DARK_GREY);
+        LCD_FillCircle(x + 12, 138, 8);
+        snprintf(line, sizeof(line), "L%u", i + 1);
+        Gui_Text12(x + 4, 154, line, on ? LIGHT_GREEN : LIGHT_GREY);
+    }
+    Gui_Text12(4, 188, "KEY5=PA8 Back/Home", LIGHT_CYAN);
+    Gui_Text12(4, 206, GPIO_ReadOutputDataBit(LED1_PORT, LED1_PIN) == 0 ? "PC13 heartbeat ON" : "PC13 heartbeat OFF", LIGHT_GREY);
 }
 
 static void Menu_PageDebug(void)
 {
     Lidar_DataTypeDef *lidar = Lidar_GetData();
-    LCD_SetAsciiFont(&ASCII_Font16);
-    LCD_SetColor(LIGHT_GREEN);
-    LCD_DisplayString(4, 24, "Heap:"); LCD_DisplayNumber(60, 24, xPortGetFreeHeapSize(), 6);
-    LCD_DisplayString(140, 24, "B");
-    LCD_DisplayString(4, 44, "Min :"); LCD_DisplayNumber(60, 44, xPortGetMinimumEverFreeHeapSize(), 6);
-    LCD_DisplayString(140, 44, "B");
-    LCD_DisplayString(4, 68, "UI stack min:"); LCD_DisplayNumber(116, 68, uxTaskGetStackHighWaterMark(NULL), 4);
+    size_t freeHeap = xPortGetFreeHeapSize();
+    char line[60];
+
+    snprintf(line, sizeof(line), "Heap free:%u min:%u B", freeHeap, xPortGetMinimumEverFreeHeapSize());
+    Gui_Text12(4, 28, line, LIGHT_GREEN);
+    Gui_Bar(4, 48, 226, 12, freeHeap, 40000, LIGHT_GREEN);
+    snprintf(line, sizeof(line), "UI stack min: %u words", uxTaskGetStackHighWaterMark(NULL));
+    Gui_Text12(4, 72, line, LIGHT_GREEN);
+    snprintf(line, sizeof(line), "X3Pro:%s Nodes:%lu Scans:%lu Err:%lu", lidar->online ? "ON" : "OFF",
+             (unsigned long)lidar->nodes, (unsigned long)lidar->scans, (unsigned long)lidar->errors);
+    Gui_Text12(4, 100, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "Maps:%u  Control source:%u", MiniMapStore_GetCount(), Car_GetActiveSrc());
+    Gui_Text12(4, 128, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "E-stop:%u source:%u count:%lu", Estop_IsActive(), Estop_GetSource(),
+             (unsigned long)Estop_GetCount());
+    Gui_Text12(4, 154, line, Estop_IsActive() ? LIGHT_RED : LCD_WHITE);
+    Gui_Text12(4, 182, "Voice / BT / WiFi are handled by ESP32", LIGHT_YELLOW);
+    Gui_Text12(4, 202, "Reset: ESP command", LIGHT_GREY);
+}
+
+static void Menu_PageSpecial(void)
+{
+    const SpecialTask_Status_TypeDef *status = SpecialTask_GetStatus();
+    uint32_t stateColor = status->state == TASK_STATE_ERROR ? LIGHT_RED :
+                          (status->state == TASK_STATE_RETURNING || status->state == TASK_STATE_FULL ?
+                           LIGHT_YELLOW : (status->state == TASK_STATE_DONE ? LIGHT_GREEN : LIGHT_CYAN));
+    char line[56];
+
+    Gui_Box(4, 28, 232, 44, LIGHT_RED, DARK_BLUE);
+    snprintf(line, sizeof(line), "TASK %u", g_task_lxp);
+    Gui_Text(14, 34, line, LCD_WHITE);
+    Gui_Text(150, 34, (char *)SpecialTask_GetStateName(), stateColor);
+    Gui_Text12(14, 54, (char *)SpecialTask_GetPrompt(), stateColor);
+
     LCD_SetColor(LIGHT_CYAN);
-    LCD_DisplayString(4, 92, "LD19:"); LCD_DisplayString(60, 92, lidar->online ? "ON " : "OFF");
-    LCD_DisplayString(120, 92, "RPM:"); LCD_DisplayNumber(164, 92, lidar->speed / 60, 4);
-    LCD_DisplayString(4, 112, "Pkt:"); LCD_DisplayNumber(52, 112, lidar->packets, 7);
-    LCD_DisplayString(4, 132, "CRC:"); LCD_DisplayNumber(52, 132, lidar->crcErrors, 6);
-    LCD_SetColor(LIGHT_YELLOW);
-    LCD_DisplayString(4, 156, "Nodes:"); LCD_DisplayNumber(68, 156, MapCollent_GetCount(), 3);
-    LCD_DisplayString(120, 156, "E:"); LCD_DisplayNumber(144, 156, Estop_GetSource(), 3);
-    LCD_DisplayString(4, 176, "E-stop count:"); LCD_DisplayNumber(116, 176, Estop_GetCount(), 5);
-    LCD_SetColor(LIGHT_GREY);
-	/* 当前是谁在驱动底盘(CAR_SRC_*: 1=摇杆/2=避障/3=视觉/4=自检), 0=还没收到过命令 */
-	LCD_DisplayString(4, 200, "Src:");
-	LCD_DisplayNumber(44, 200, Car_GetActiveSrc(), 1);
-	LCD_DisplayString(64, 200, "reset: ESP cmd / K3");
+    LCD_DrawCircle(24, 94, 5);
+    LCD_DrawLine(30, 94, 198, 94);
+    LCD_DrawLine(198, 94, 187, 87);
+    LCD_DrawLine(198, 94, 187, 101);
+    LCD_DrawCircle(210, 94, 5);
 
+    if (g_task_lxp == 2)
+    {
+        MiniMapTile_TypeDef *active = MiniMapStore_GetActive();
+        MiniMapTile_TypeDef *target = MiniMapStore_GetMap(status->targetMap);
+        const MiniMapStatus_TypeDef *mapStatus = MiniMapStore_GetStatus();
+        Gui_Text12(8, 106, "NOW", LIGHT_GREY);
+        Gui_Text12(184, 106, "FIRST", LIGHT_GREY);
+        if (active)
+            snprintf(line, sizeof(line), "Now:#%u %s", active->info.id,
+                     active->info.name[0] ? active->info.name : "(unnamed)");
+        else snprintf(line, sizeof(line), "Now: no active map");
+        Gui_Text12(4, 128, line, LCD_WHITE);
+        if (target)
+            snprintf(line, sizeof(line), "Goal:#%u %s", target->info.id,
+                     target->info.name[0] ? target->info.name : "(unnamed)");
+        else snprintf(line, sizeof(line), "Goal: first map unavailable");
+        Gui_Text12(4, 148, line, LIGHT_GREEN);
+        snprintf(line, sizeof(line), "Next:#%u Hops:%u Grid:%u/%u",
+                 status->nextMap, status->mapHops, status->pathIndex, status->pathCount);
+        Gui_Text12(4, 168, line, LIGHT_CYAN);
+        snprintf(line, sizeof(line), "Pose X%.0f Y%.0f H%.0f",
+                 mapStatus->xCm, mapStatus->yCm, mapStatus->heading);
+        Gui_Text12(4, 188, line, LCD_WHITE);
+        Gui_Text12(4, 206, "BT8:return  A* / lidar / SD wait", LIGHT_YELLOW);
+        return;
+    }
+
+    Gui_Text12(8, 106, "START", LIGHT_GREY);
+    Gui_Text12(190, 106, "END", LIGHT_GREY);
+    snprintf(line, sizeof(line), "Segments:%u/%u", status->segments, TASK_ROUTE_CAPACITY);
+    Gui_Text12(4, 128, line, LCD_WHITE);
+    Gui_Bar(126, 128, 104, 10, status->segments, TASK_ROUTE_CAPACITY, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "Remain:%u  Returned:%lu", status->remaining, (unsigned long)status->returnedSegments);
+    Gui_Text12(4, 148, line, LCD_WHITE);
+    snprintf(line, sizeof(line), "Return speed:%u  Timeout:%lu", TASK_RETURN_SPEED, (unsigned long)status->timeouts);
+    Gui_Text12(4, 168, line, LIGHT_YELLOW);
+    Gui_Text12(4, 188, "BT2:new start  BT3:abort return", LIGHT_GREEN);
+    Gui_Text12(4, 206, "BT joystick:drive  BT4:return route", LIGHT_YELLOW);
 }
 
-/*---------------------- 各页面绘制 ---------------------------*/
-
-/*************************************************************************************************
-*	页1 概览: 目标速度/轮速/电压/距离/定位来源
-*************************************************************************************************/
-static void Menu_PageOverview(void)
+static uint32_t Menu_MapCellColor(MiniMapCell_TypeDef cell)
 {
-    Location_DataTypeDef *loc = Location_GetData();
-    uint16_t front = Lidar_GetMinDistance(0, 20);
-    LCD_SetAsciiFont(&ASCII_Font20);
-    LCD_SetColor(LCD_CYAN);
-    LCD_DisplayString(4, 24, "Smart Picking Car");
-    LCD_SetAsciiFont(&ASCII_Font16);
-    LCD_SetColor(Estop_IsActive() ? LIGHT_RED : LIGHT_GREEN);
-    LCD_DisplayString(4, 52, Estop_IsActive() ? "STATUS: ESTOP" : "STATUS: READY");
-    LCD_SetColor(LCD_WHITE);
-    LCD_DisplayString(4, 76, "Mode:"); LCD_DisplayString(52, 76, (char *)Menu_GetModeName());
-    LCD_DisplayString(140, 76, "Run:"); LCD_DisplayString(180, 76, Car_IsRunning() ? "YES" : "NO ");
-    LCD_DisplayString(4, 98, "Speed:"); LCD_DisplayNumber(60, 98, g_speed, 3);
-    LCD_DisplayString(100, 98, "Basket:"); LCD_DisplayNumber(164, 98, g_basket, 3);
-    LCD_SetColor(LIGHT_GREEN);
-    LCD_DisplayString(4, 122, "Power:"); LCD_DisplayDecimals(60, 122, SensorADC_GetVoltage(ADC_CH_POWER1), 5, 2);
-    LCD_DisplayString(140, 122, "V");
-    LCD_SetColor(LIGHT_CYAN);
-    LCD_DisplayString(4, 144, "Front:"); LCD_DisplayNumber(60, 144, front / 10, 4);
-    LCD_DisplayString(100, 144, "cm  Ultra:"); LCD_DisplayNumber(172, 144, (int32_t)g_distFixed, 4);
-    LCD_SetColor(LIGHT_YELLOW);
-    LCD_DisplayString(4, 170, "GPS:"); LCD_DisplayString(44, 170, (char *)Location_GetSourceName());
-    LCD_DisplayString(100, 170, "Sat:"); LCD_DisplayNumber(140, 170, loc->satellites, 2);
-    LCD_DisplayString(4, 192, "ESP:"); LCD_DisplayNumber(44, 192, UARTHost_GetStatus()->rxLines, 5);
-    LCD_DisplayString(100, 192, "Map:"); LCD_DisplayNumber(140, 192, MapCollent_GetCount(), 3);
+    uint8_t visited = (cell.flags & MINIMAP_CELL_VISITED) != 0;
+    switch (cell.flag)
+    {
+        case MINIMAP_AREA_UNKNOWN:  return visited ? 0x404040 : 0x101010;
+        case MINIMAP_AREA_VERIFIED: return visited ? LIGHT_GREEN : 0x004000;
+        case MINIMAP_AREA_SAFE:     return visited ? LIGHT_CYAN : 0x004040;
+        case MINIMAP_AREA_WALL:     return visited ? LIGHT_RED : 0x800000;
+        case MINIMAP_AREA_TASK:     return visited ? LIGHT_YELLOW : 0x808000;
+        default:                    return visited ? LIGHT_MAGENTA : 0x800080;
+    }
 }
 
-static void Menu_PageMotor(void)
+static void Menu_PageMapGrid(void)
 {
-	uint8_t i;
+    MiniMapTile_TypeDef *map = MiniMapStore_GetActive();
+    const MiniMapStatus_TypeDef *status = MiniMapStore_GetStatus();
+    char line[72];
+    uint8_t x;
+    uint8_t y;
+    int cellX = (int)(status->xCm >= 0 ? status->xCm / MINIMAP_CELL_CM :
+                     (status->xCm - MINIMAP_CELL_CM + 1) / MINIMAP_CELL_CM) + MINIMAP_W / 2;
+    int cellY = (int)(status->yCm >= 0 ? status->yCm / MINIMAP_CELL_CM :
+                     (status->yCm - MINIMAP_CELL_CM + 1) / MINIMAP_CELL_CM) + MINIMAP_H / 2;
 
-	LCD_SetAsciiFont(&ASCII_Font16);
-	LCD_SetColor(LCD_WHITE);
+    MapView_Refresh(0);
+    LCD_ClearRect(0, 18, 240, 44);
+    if (map)
+    {
+        snprintf(line, sizeof(line), "TASK_%u %s #%u S%d,%d",
+                 (unsigned)NavLog_GetTaskId(), map->info.name[0] ? map->info.name : "(unnamed)",
+                 (unsigned)map->info.id, map->info.sign[0], map->info.sign[1]);
+        Gui_Text12(4, 20, line, LIGHT_YELLOW);
+        snprintf(line, sizeof(line), "File:%s 32x32 5cm", map->info.fileName);
+        Gui_Text12(4, 34, line, LCD_WHITE);
+        snprintf(line, sizeof(line), "X%.0f Y%.0f H%.0f V%u",
+                 status->xCm, status->yCm, status->heading, (unsigned)status->visitedCells);
+        Gui_Text12(4, 48, line, LIGHT_CYAN);
+    }
+    else
+    {
+        Gui_Text12(4, 20, "STARTING MINIMAP...", LIGHT_YELLOW);
+        Gui_Text12(4, 34, "Encoder origin: center cell 16,16", LIGHT_GREY);
+        Gui_Text12(4, 48, "No GPS fix is required", LIGHT_CYAN);
+    }
 
-	/* 每行一个电机: M1 T:目标 F:反馈 P:占空比 */
-	for (i = 0; i < MOTOR_NUM; i++)
-	{
-		uint16_t y = 24 + i * 20;
+    for (y = 0; y < MINIMAP_H; y++)
+    {
+        for (x = 0; x < MINIMAP_W; x++)
+        {
+            LCD_SetColor(Menu_MapCellColor(MiniMapStore_GetCell(x, y)));
+            LCD_FillRect(56 + x * 4, 62 + (MINIMAP_H - 1 - y) * 4, 4, 4);
+        }
+    }
+    LCD_SetColor(DARK_GREY);
+    LCD_DrawRect(55, 61, 130, 130);
+    Gui_Text12(190, 62, "N", LIGHT_CYAN);
+    Gui_Text12(190, 78, "+Y", LIGHT_CYAN);
+    Gui_Text12(190, 174, "+X", LIGHT_CYAN);
+    if (map && status->recordOk && cellX >= 0 && cellX < MINIMAP_W && cellY >= 0 && cellY < MINIMAP_H)
+    {
+        int px = 58 + cellX * 4;
+        int py = 64 + (MINIMAP_H - 1 - cellY) * 4;
+        float radians = status->heading * 0.01745329252f;
+        int endX = px + (int)(sinf(radians) * 7.0f);
+        int endY = py - (int)(cosf(radians) * 7.0f);
+        LCD_SetColor(LCD_WHITE);
+        LCD_DrawRect(55 + cellX * 4, 61 + (MINIMAP_H - 1 - cellY) * 4, 6, 6);
+        LCD_DrawLine((uint16_t)px, (uint16_t)py, (uint16_t)endX, (uint16_t)endY);
+    }
 
-		LCD_DisplayString(4, y, "M"); LCD_DisplayNumber(20, y, i + 1, 1);
-		LCD_DisplayString(36, y, "T:"); LCD_DisplayNumber(64, y, Car_GetTarget(i), 5);
-		LCD_DisplayString(108, y, "F:"); LCD_DisplayNumber(132, y, Car_GetSpeed(i), 5);
-		LCD_DisplayString(176, y, "P:"); LCD_DisplayNumber(200, y, Motor_GetPwm(i), 4);
-	}
-
-	/* 方向脚实际电平: 正转应为 10 */
-	LCD_SetColor(LIGHT_YELLOW);
-	LCD_DisplayString(4, 108, "Dir");
-	for (i = 0; i < MOTOR_NUM; i++)
-	{
-		uint16_t x = 44 + i * 48;
-
-		LCD_DisplayNumber(x, 108, i + 1, 1);
-		LCD_DisplayString(x + 8, 108, ":");
-		LCD_DisplayNumber(x + 16, 108,
-			(int32_t)GPIO_ReadOutputDataBit(s_motorDirPin[i][0].port, s_motorDirPin[i][0].pin), 1);
-		LCD_DisplayNumber(x + 24, 108,
-			(int32_t)GPIO_ReadOutputDataBit(s_motorDirPin[i][1].port, s_motorDirPin[i][1].pin), 1);
-	}
-
-	/* 编码器累计脉冲 */
-	LCD_SetColor(LIGHT_CYAN);
-	LCD_DisplayString(4, 132, "ENC1:"); LCD_DisplayNumber(56, 132, Encoder_GetTotal(0), 8);
-	LCD_DisplayString(124, 132, "ENC2:"); LCD_DisplayNumber(176, 132, Encoder_GetTotal(1), 8);
-	LCD_DisplayString(4, 152, "ENC3:"); LCD_DisplayNumber(56, 152, Encoder_GetTotal(2), 8);
-	LCD_DisplayString(124, 152, "ENC4:"); LCD_DisplayNumber(176, 152, Encoder_GetTotal(3), 8);
-
-	LCD_SetColor(LIGHT_GREY);
-	LCD_DisplayString(4, 176, "T:target F:feedback P:PWM");
+    {
+        static const uint8_t areas[] = {0, 1, 2, 3, 8};
+        static const uint8_t positions[] = {4, 52, 100, 148, 196};
+        uint8_t i;
+        for (i = 0; i < sizeof(areas); i++)
+        {
+            MiniMapCell_TypeDef cell;
+            char label[2] = {(char)('0' + areas[i]), 0};
+            cell.flag = areas[i];
+            cell.flags = MINIMAP_CELL_VISITED;
+            LCD_SetColor(Menu_MapCellColor(cell));
+            LCD_FillRect(positions[i], 196, 8, 8);
+            Gui_Text12(positions[i] + 11, 194, label, LCD_WHITE);
+        }
+    }
 }
 
-/*************************************************************************************************
-*	页3 传感器: 超声波/舵机/电压/亮度/湿度
-*************************************************************************************************/
-static void Menu_PageSensor(void)
+static void Menu_PageMapTask(void)
 {
-	LCD_SetAsciiFont(&ASCII_Font16);
-	LCD_SetColor(LIGHT_CYAN);
+    const NavLog_Info_TypeDef *info = NavLog_GetInfo();
+    MiniMapTile_TypeDef *map = MiniMapStore_GetActive();
+    char line[72];
 
-	LCD_DisplayString(4, 24, "DistF:"); LCD_DisplayNumber(64, 24, (int32_t)g_distFixed, 4);
-	LCD_DisplayString(120, 24, "cm");
-	LCD_DisplayString(4, 44, "DistR:"); LCD_DisplayNumber(64, 44, (int32_t)g_distRadar, 4);
-	LCD_DisplayString(120, 44, "cm");
-	if (Servo_IsEnabled())
-	{
-		LCD_DisplayString(4, 64, "Servo:"); LCD_DisplayNumber(64, 64, (int32_t)g_servoAngle, 3);
-		LCD_DisplayString(120, 64, "deg");
-	}
-	else
-	{
-		/* 舵机因供电不足被整体禁用(servo.c 函数体全注释), 显示 OFF 避免误解 */
-		LCD_DisplayString(4, 64, "Servo: OFF (disabled)");
-	}
+    LCD_ClearRect(0, 18, 240, 192);
+    snprintf(line, sizeof(line), "Current:TASK_%u  SD:%s",
+             (unsigned)NavLog_GetTaskId(), info->sdOk ? "OK" : "NOT READY");
+    Gui_Text12(4, 20, line, info->sdOk ? LIGHT_GREEN : LIGHT_RED);
+    if (NavLog_GetTaskId() < 65535u)
+        snprintf(line, sizeof(line), "Next new folder: TASK_%u", (unsigned)NavLog_GetTaskId() + 1u);
+    else
+        snprintf(line, sizeof(line), "Next new folder: ID FULL");
+    Gui_Text12(4, 36, line, LIGHT_YELLOW);
 
-	LCD_SetColor(LIGHT_GREEN);
-	LCD_DisplayString(4, 88, "PWR1:"); LCD_DisplayDecimals(56, 88, SensorADC_GetVoltage(ADC_CH_POWER1), 4, 2);
-	LCD_DisplayString(120, 88, "V");
-	LCD_DisplayString(4, 108, "PWR2:"); LCD_DisplayDecimals(56, 108, SensorADC_GetVoltage(ADC_CH_POWER2), 4, 2);
-	LCD_DisplayString(120, 108, "V");
+    snprintf(line, sizeof(line), "Root: %s", NavLog_GetTaskDir());
+    Gui_Clipped(4, 52, line, 38, LCD_WHITE);
+    snprintf(line, sizeof(line), "Map:  %s", NavLog_GetMapDir());
+    Gui_Clipped(4, 68, line, 38, LCD_WHITE);
+    snprintf(line, sizeof(line), "Log:  %s/CARLOG", NavLog_GetTaskDir());
+    Gui_Clipped(4, 84, line, 38, LCD_WHITE);
 
-	LCD_SetColor(LIGHT_YELLOW);
-	LCD_DisplayString(4, 132, "Light:"); LCD_DisplayNumber(64, 132, SensorADC_GetRaw(ADC_CH_LIGHT), 4);
-	LCD_DisplayDecimals(120, 132, SensorADC_GetVoltage(ADC_CH_LIGHT), 4, 2);
-	LCD_DisplayString(160, 132, "V");
-	LCD_DisplayString(4, 152, "Humi :"); LCD_DisplayNumber(64, 152, SensorADC_GetRaw(ADC_CH_HUMIDITY), 4);
-	LCD_DisplayDecimals(120, 152, SensorADC_GetVoltage(ADC_CH_HUMIDITY), 4, 2);
-	LCD_DisplayString(160, 152, "V");
+    snprintf(line, sizeof(line), "Maps:%u  Routes:%u  Points:%lu",
+             MiniMapStore_GetCount(), MiniMapStore_GetRouteCount(), (unsigned long)info->points);
+    Gui_Text12(4, 100, line, LIGHT_CYAN);
+    snprintf(line, sizeof(line), "Active: %s", map ? map->info.fileName : "waiting for map");
+    Gui_Clipped(4, 116, line, 38, LCD_WHITE);
+    snprintf(line, sizeof(line), "Legacy migration: %s",
+             info->migration == 1 ? "OK" : (info->migration == 2 ? "CHECK ROOT" : "NOT CHECKED"));
+    Gui_Text12(4, 132, line, info->migration == 2 ? LIGHT_RED : LIGHT_GREY);
+    Gui_Text12(4, 148, "New TASK saves current MAP and CSV first", LIGHT_GREY);
 
-	LCD_SetColor(LIGHT_GREY);
-	LCD_DisplayString(4, 176, "Light/Humi: raw + pin V");
+    if (info->taskBusy)
+        Gui_Text12(4, 164, "Creating TASK, please wait...", LIGHT_YELLOW);
+    else if (info->taskResult && (uint32_t)(Get_Ms() - info->taskMs) < 5000u)
+    {
+        if (info->taskResult == 1)
+            snprintf(line, sizeof(line), "Now recording to TASK_%u", (unsigned)NavLog_GetTaskId());
+        else
+            snprintf(line, sizeof(line), "TASK change error E%u; check SD", (unsigned)info->taskError);
+        Gui_Text12(4, 164, line, info->taskResult == 1 ? LIGHT_GREEN : LIGHT_RED);
+    }
+    else
+        Gui_Text12(4, 164, "Ready. No new folder until K4.", LIGHT_GREY);
+    Gui_Text12(4, 180, "Old TASK folders are never deleted", LIGHT_GREY);
+    Gui_Text12(4, 196, "K4: create new   K5: keep current", LIGHT_YELLOW);
 }
 
-/*************************************************************************************************
-*	页4 MPU6050: 加速度/角速度/温度
-*
-*	说    明:	显示的是去除上电静止零偏后的值(调零见 location.c):
-*				车头向加速度轴(LOC_ACC_AXIS)减加速度零偏, 陀螺Z轴减陀螺零偏;
-*				其余轴没有零偏校准, 显示原始值。
-*************************************************************************************************/
-static void Menu_PageMpu(void)
-{
-	float acc[3], gyroZ;
-
-	LCD_SetAsciiFont(&ASCII_Font16);
-
-	if (!g_mpuOK)
-	{
-		LCD_SetColor(LIGHT_RED);
-		LCD_DisplayString(4, 24, "MPU6050: NOT FOUND");
-		return;
-	}
-
-	/* 调零: 车头向加速度与陀螺Z轴减去上电静止校准的零偏 */
-	acc[0] = g_mpu.accXms;
-	acc[1] = g_mpu.accYms;
-	acc[2] = g_mpu.accZms;
-	acc[LOC_ACC_AXIS] -= Location_GetAccBias();
-	gyroZ  = g_mpu.gyroZds - Location_GetGyroBias();
-
-	LCD_SetColor(LIGHT_MAGENTA);
-	LCD_DisplayString(4, 24, "AX:"); LCD_DisplayDecimals(36, 24, acc[0], 7, 2);
-	LCD_DisplayString(140, 24, "m/s2");
-	LCD_DisplayString(4, 44, "AY:"); LCD_DisplayDecimals(36, 44, acc[1], 7, 2);
-	LCD_DisplayString(140, 44, "m/s2");
-	LCD_DisplayString(4, 64, "AZ:"); LCD_DisplayDecimals(36, 64, acc[2], 7, 2);
-	LCD_DisplayString(140, 64, "m/s2");
-
-	LCD_SetColor(LIGHT_CYAN);
-	LCD_DisplayString(4, 88, "GX:"); LCD_DisplayDecimals(36, 88, g_mpu.gyroXds, 7, 1);
-	LCD_DisplayString(140, 88, "dps");
-	LCD_DisplayString(4, 108, "GY:"); LCD_DisplayDecimals(36, 108, g_mpu.gyroYds, 7, 1);
-	LCD_DisplayString(140, 108, "dps");
-	LCD_DisplayString(4, 128, "GZ:"); LCD_DisplayDecimals(36, 128, gyroZ, 7, 1);
-	LCD_DisplayString(140, 128, "dps");
-
-	LCD_SetColor(LIGHT_YELLOW);
-	LCD_DisplayString(4, 152, "Temp:"); LCD_DisplayDecimals(52, 152, g_mpu.temperature, 5, 1);
-	LCD_DisplayString(140, 152, "C");
-
-	/* 上电静止调零的结果: 开机时必须让小车静止, 这里确认零偏是否有效。
-	 * Zero=FAIL 说明校准期间车在动(或MPU不在线), 此时航向会持续漂移, 需要重新上电校准。 */
-	LCD_SetColor(LIGHT_GREEN);
-	LCD_DisplayString(4, 176, "Zero:");
-	LCD_DisplayString(44, 176, Location_IsCalibrated() ? "OK  " : "FAIL");
-	LCD_DisplayString(88, 176, "BiasZ:");
-	LCD_DisplayDecimals(136, 176, Location_GetGyroBias(), 5, 2);
-
-	LCD_SetColor(LIGHT_CYAN);
-	LCD_DisplayString(4, 192, "Noise:");
-	LCD_DisplayDecimals(52, 192, Location_GetGyroNoise(), 5, 2);
-	LCD_DisplayString(100, 192, "dps (static cal)");
-}
-
-/*************************************************************************************************
-*	页5 GPS: 融合定位(来源/经纬度/速度/航向/卫星/UTC)
-*************************************************************************************************/
-static void Menu_PageGps(void)
-{
-	Location_DataTypeDef *loc = Location_GetData();
-	GPS_DataTypeDef      *gps = GPS_GetData();
-
-	LCD_SetAsciiFont(&ASCII_Font16);
-
-	LCD_SetColor(LIGHT_YELLOW);
-	LCD_DisplayString(4, 24, "Src:"); LCD_DisplayString(44, 24, (char *)Location_GetSourceName());
-	LCD_DisplayString(120, 24, "Sats:"); LCD_DisplayNumber(172, 24, loc->satellites, 2);
-
-	LCD_SetColor(LCD_WHITE);
-	LCD_DisplayString(4, 48, "Lat:"); LCD_DisplayDecimals(44, 48, loc->latitude, 9, 5);
-	LCD_DisplayString(4, 68, "Lon:"); LCD_DisplayDecimals(44, 68, loc->longitude, 9, 5);
-	LCD_DisplayString(4, 88, "Spd:"); LCD_DisplayDecimals(44, 88, loc->speedKmh, 5, 1);
-	LCD_DisplayString(110, 88, "km/h");
-
-	LCD_SetColor(LIGHT_CYAN);
-	LCD_DisplayString(4, 112, "Course:"); LCD_DisplayDecimals(76, 112, loc->course, 6, 1);
-	LCD_DisplayString(4, 132, "Head  :"); LCD_DisplayDecimals(76, 132, loc->heading, 6, 1);
-
-	LCD_SetColor(LIGHT_GREY);
-	LCD_DisplayString(4, 156, "Fix:"); LCD_DisplayNumber(44, 156, gps->fixQuality, 1);
-	LCD_DisplayString(64, 156, "HDOP:"); LCD_DisplayDecimals(116, 156, gps->hdop, 4, 1);
-	LCD_DisplayString(4, 176, "UTC:");
-	LCD_DisplayNumber(44, 176, gps->hour, 2);   LCD_DisplayString(60, 176, ":");
-	LCD_DisplayNumber(68, 176, gps->minute, 2); LCD_DisplayString(84, 176, ":");
-	LCD_DisplayNumber(92, 176, gps->second, 2);
-
-	/* 精度诊断行: 确认RMC真的在收(定位生效), 以及语句队列有没有丢数据 */
-	LCD_SetColor(LIGHT_GREEN);
-	LCD_DisplayString(4, 196, "RMC:"); LCD_DisplayNumber(40, 196, (int32_t)GPS_GetRmcCount(), 6);
-	LCD_DisplayString(88, 196, "Drop:"); LCD_DisplayNumber(128, 196, (int32_t)GPS_GetQueueDropped(), 3);
-	LCD_SetColor(LIGHT_CYAN);
-	LCD_DisplayString(4, 212, "Tk:"); LCD_DisplayNumber(28, 212, (int32_t)NavLog_GetCount(), 4);
-	LCD_DisplayString(60, 212, "SD:"); LCD_DisplayString(84, 212, (char *)NavLog_GetStateName());
-}
-
-/*************************************************************************************************
-*	页6 IO: 按键与LED实时状态
-*************************************************************************************************/
-static void Menu_PageIO(void)
-{
-	uint8_t i;
-
-	LCD_SetAsciiFont(&ASCII_Font16);
-	LCD_SetColor(LCD_WHITE);
-
-	/* 按键实时状态: DOWN=按下 */
-	for (i = 0; i < CAR_KEY_NUM; i++)
-	{
-		uint16_t x = 4 + (i % 2) * 116;
-		uint16_t y = 24 + (i / 2) * 20;
-
-		LCD_DisplayString(x, y, "KEY"); LCD_DisplayNumber(x + 24, y, i + 1, 1);
-		LCD_DisplayString(x + 32, y, ":");
-		LCD_DisplayString(x + 40, y, CarKey_GetState(CAR_KEY1 + i) ? "DOWN" : "UP  ");
-	}
-
-	/* 车身LED状态 */
-	LCD_SetColor(LIGHT_YELLOW);
-	for (i = 0; i < CAR_LED_NUM; i++)
-	{
-		uint16_t x = 4 + (i % 2) * 116;
-		uint16_t y = 88 + (i / 2) * 20;
-
-		LCD_DisplayString(x, y, "LED"); LCD_DisplayNumber(x + 24, y, i + 1, 1);
-		LCD_DisplayString(x + 32, y, ":");
-		LCD_DisplayString(x + 40, y, CarLED_Get(i) ? "ON " : "OFF");
-	}
-
-	/* 板载LED(PC13, 低电平点亮) */
-	LCD_SetColor(LIGHT_CYAN);
-	LCD_DisplayString(4, 132, "PC13:");
-	LCD_DisplayString(52, 132,
-		(GPIO_ReadOutputDataBit(LED1_PORT, LED1_PIN) == 0) ? "ON " : "OFF");
-	LCD_DisplayString(120, 132, "(heartbeat)");
-}
-
-/*************************************************************************************************
-*	页7 地图: 把小车走过的路画成"北朝上"的平面轨迹图
-*
-*	说    明:	1. 地图本身由 mapview.c 绘制在 MAP_AREA_* 指定的区域里,
-*				   这里只负责画信息行和页脚
-*				2. MapView_Refresh(1) 内部只在"轨迹有变化"时才重画,
-*				   所以300ms刷新一次不会闪屏
-*				3. 没有SD卡时轨迹依然记录在RAM里并正常显示, 只是不能保存
-*
-*************************************************************************************************/
 static void Menu_PageMap(void)
 {
-	/* 地图区域(内部按需重绘) */
-	const NavLog_Info_TypeDef *info = NavLog_GetInfo();
-	MapView_Refresh(1);
+    const NavLog_Info_TypeDef *info = NavLog_GetInfo();
+    const MiniMapStatus_TypeDef *status = MiniMapStore_GetStatus();
+    MiniMapTile_TypeDef *map = MiniMapStore_GetActive();
+    char line[72];
 
-	/* 信息行 */
-	LCD_SetAsciiFont(&ASCII_Font12);
+    if (s_mapView == 2) { Menu_PageMapTask(); return; }
+    if (s_mapView == 1) MapView_Refresh(1);
+    else Menu_PageMapGrid();
 
-	/* 保存结果: 由 LogTask 执行完后写在快照里, 这里只显示 3 秒 */
-	if (info->saveResult && (uint32_t)(Get_Ms() - info->saveMs) < 3000u)
-	{
-		LCD_SetColor(info->saveResult == 1 ? LIGHT_GREEN : LIGHT_RED);
-		LCD_DisplayString(4, 212, info->saveResult == 1 ? "Saved BMP+MAP.BIN" :
-		                                                   "Save FAILED (SD?)");
-	}
-	else
-	{
-		LCD_SetColor(LIGHT_CYAN);
-		LCD_DisplayString(4, 212, "Pts:");
-		LCD_DisplayNumber(30, 212, (int32_t)info->points, 4);
-
-		LCD_SetColor(LIGHT_GREEN);
-		LCD_DisplayDecimals(56, 212, info->distanceM, 5, 1);
-		LCD_DisplayString(88, 212, "m");
-
-		LCD_SetColor(LIGHT_YELLOW);
-		LCD_DisplayString(100, 212, "SD:");
-		LCD_DisplayString(118, 212, (char *)NavLog_GetStateName());
-
-		LCD_SetColor(LIGHT_MAGENTA);
-		LCD_DisplayString(152, 212, "K2:");
-		LCD_DisplayString(170, 212, (char *)K230_GetStateName());
-	}
-
-
-	/* 页脚 */
-	LCD_SetColor(LIGHT_GREY);
-	LCD_DisplayString(4, 226, "K4:Save holdK4:Clear holdK1/2:Zoom");
+    LCD_ClearRect(0, 210, 240, 12);
+    if (info->saveBusy)
+    {
+        snprintf(line, sizeof(line), "Saving %s + BMP...", map ? map->info.fileName : "NONE");
+        Gui_Text12(4, 212, line, LIGHT_YELLOW);
+    }
+    else if (status->pauseReason == MINIMAP_RECORD_CROSS_BUSY)
+    {
+        snprintf(line, sizeof(line), "Cross %c: saving/loading adjacent map",
+                 "NESW"[status->crossDirection & 3u]);
+        Gui_Text12(4, 212, line, LIGHT_YELLOW);
+    }
+    else if (status->crossPending)
+    {
+        snprintf(line, sizeof(line), "Boundary %c: adjacent map queued",
+                 "NESW"[status->crossDirection & 3u]);
+        Gui_Text12(4, 212, line, LIGHT_YELLOW);
+    }
+    else if (status->pauseReason == MINIMAP_RECORD_SLIP)
+        Gui_Text12(4, 212, "Wheel slip: sample dropped, not mapped", LIGHT_RED);
+    else if (status->pauseReason == MINIMAP_RECORD_CROSS_ERROR)
+    {
+        snprintf(line, sizeof(line), "Cross E%u: K4 retry or return inside",
+                 (unsigned)status->crossError);
+        Gui_Text12(4, 212, line, LIGHT_RED);
+    }
+    else if (info->saveResult && (uint32_t)(Get_Ms() - info->saveMs) < 4000u)
+    {
+        if (info->saveResult == 1)
+            snprintf(line, sizeof(line), "Saved %s + BMP", map ? map->info.fileName : "NONE");
+        else
+            snprintf(line, sizeof(line), "Save fail M%u C%u B%u",
+                     (unsigned)info->saveMapError, (unsigned)info->saveCatalogError,
+                     (unsigned)info->saveBmpError);
+        Gui_Text12(4, 212, line, info->saveResult == 1 ? LIGHT_GREEN : LIGHT_RED);
+    }
+    else if (status->ioBusy)
+        Gui_Text12(4, 212, "SD busy: map recorder paused", LIGHT_YELLOW);
+    else if (status->crossError != 0)
+    {
+        snprintf(line, sizeof(line), "Last cross SD error E%u; K4 retry",
+                 (unsigned)status->crossError);
+        Gui_Text12(4, 212, line, LIGHT_RED);
+    }
+    else if (!status->recordOk)
+        Gui_Text12(4, 212, status->visitedCells ? "OUT OF MAP (1.6x1.6m)" : "Waiting for first cell",
+                   status->visitedCells ? LIGHT_RED : LIGHT_YELLOW);
+    else
+    {
+        if (s_mapView == 0)
+        {
+            Lidar_DataTypeDef *lidar = Lidar_GetData();
+            snprintf(line, sizeof(line), "Wall:%u Hit:%lu Out:%lu%s",
+                     status->wallCells, (unsigned long)status->lidarHits,
+                     (unsigned long)status->lidarDropped, lidar->online ? "" : " L:OFF");
+            Gui_Clipped(4, 212, line, 38, lidar->online ? LIGHT_CYAN : LIGHT_YELLOW);
+        }
+        else
+        {
+            snprintf(line, sizeof(line), "Pts:%u %.1fm Maps:%u Routes:%u", info->points, info->distanceM,
+                     MiniMapStore_GetCount(), MiniMapStore_GetRouteCount());
+            Gui_Text12(4, 212, line, LIGHT_CYAN);
+        }
+    }
 }
 
-/*************************************************************************************************
-*	函 数 名:	Menu_SelfTestStart / Menu_SelfTestTick
-*
-*	函数功能:	电机三段自检(非阻塞状态机), 通过USART1打印结果:
-*				阶段1: 4个电机同时30%PWM转2秒, 打印各路编码器脉冲
-*				阶段2: 逐个电机单独转1秒, 打印各路编码器脉冲和方向脚电平
-*				阶段3: 手转测试, 10秒内用手逐个转动轮子, 每秒打印4路编码器累计值,
-*				       用于确认 编码器通道 与 轮子 的实际对应关系
-*
-*	说    明:	KEY4启动, Tick由 Menu_KeyProcess 每50ms调用;
-*				测试期间 LCD/心跳/传感器 均正常运行
-*
-*************************************************************************************************/
 typedef enum
 {
-	ST_IDLE = 0,	// 空闲
-	ST1_RUN,		// 阶段1: 全部电机转2s
-	ST1_REST,		// 阶段1: 停1s
-	ST2_SETTLE,		// 阶段2: 单电机启动后等50ms回读电平
-	ST2_RUN,		// 阶段2: 单电机转950ms
-	ST2_REST,		// 阶段2: 停500ms换下一个
-	ST3_HAND,		// 阶段3: 10s手转, 每秒打印
+    ST_IDLE = 0,
+    ST1_RUN,
+    ST1_REST,
+    ST2_SETTLE,
+    ST2_RUN,
+    ST2_REST,
+    ST3_HAND
 } SelfTestState_TypeDef;
 
 static SelfTestState_TypeDef s_testState = ST_IDLE;
+static uint32_t s_testTimer;
+static uint8_t s_testMotor;
+static uint8_t s_testSecond;
 
-static uint32_t s_testTimer  = 0;
-static uint8_t  s_testMotor  = 0;	// 阶段2当前电机
-static uint8_t  s_testSecond = 0;	// 阶段3已过秒数
+uint8_t Menu_IsSelfTestActive(void)
+{
+    return s_testState != ST_IDLE;
+}
 
 static void Menu_SelfTestStart(void)
 {
-	uint8_t i;
-
-	if (s_testState != ST_IDLE)
-	{
-		printf("[MOTOR TEST] busy, already running\r\n");
-		return;
-	}
-
-	Car_Stop();			// 先停车
-	Car_TestLock(1);	// 自检期间独占底盘: 其它源(摇杆/避障/K230)的命令一律丢弃
-
-	printf("\r\n[TEST 1/3] all motors 30%%PWM for 2s\r\n");
-	for (i = 0; i < MOTOR_NUM; i++) Encoder_ReadDelta(i);	// 清增量
-	/* 四轮同PWM必须用"一条命令带4个轮子": 邮箱只保留最新一条,
-	 * 循环投递4次的话只有最后一个轮子会转(这是改造时踩过的坑) */
-	Car_PostPwmAll(CAR_SRC_TEST, 300);
-
-
-	s_testTimer = Get_Ms();
-	s_testState = ST1_RUN;
+    uint8_t i;
+    if (s_testState != ST_IDLE)
+    {
+        printf("[MOTOR TEST] busy, already running\r\n");
+        return;
+    }
+    Car_Stop();
+    Car_TestLock(1);
+    printf("\r\n[TEST 1/3] all motors 30%%PWM for 2s\r\n");
+    for (i = 0; i < MOTOR_NUM; i++) Encoder_ReadDelta(i);
+    Car_PostPwmAll(CAR_SRC_TEST, 300);
+    s_testTimer = Get_Ms();
+    s_testState = ST1_RUN;
 }
 
 static void Menu_SelfTestTick(void)
 {
-	uint32_t now = Get_Ms();
-	uint8_t  i;
-	int16_t  delta;
+    uint32_t now = Get_Ms();
+    uint8_t i;
+    int16_t delta;
 
-	switch (s_testState)
-	{
-		case ST_IDLE:
-			break;
-
-		case ST1_RUN:	// 齐转2s到 -> 停车打印增量
-			if ((uint32_t)(now - s_testTimer) >= 2000)
-			{
-				int16_t d[4];
-				for (i = 0; i < MOTOR_NUM; i++) d[i] = Encoder_ReadDelta(i);
-				Car_PostBrake(CAR_SRC_TEST);
-				printf("[TEST 1/3] enc delta: M1=%d M2=%d M3=%d M4=%d\r\n",
-					   d[0], d[1], d[2], d[3]);
-				s_testTimer = now;
-				s_testState = ST1_REST;
-			}
-			break;
-
-		case ST1_REST:	// 停1s -> 进入阶段2, 启动第一个电机
-			if ((uint32_t)(now - s_testTimer) >= 1000)
-			{
-				printf("[TEST 2/3] each motor runs 1s @30%%PWM (IN1/IN2 = actual pin level)\r\n");
-				s_testMotor = 0;
-				Encoder_ReadDelta(s_testMotor);
-				printf("M%d run... ", s_testMotor + 1);
-				Buzzer_Beep(2000, 50);
-					Car_PostPwm(CAR_SRC_TEST, s_testMotor, 300);
-				s_testTimer = now;
-				s_testState = ST2_SETTLE;
-			}
-			break;
-
-		case ST2_SETTLE:	// 50ms电平稳定 -> 回读方向脚
-			if ((uint32_t)(now - s_testTimer) >= 50)
-			{
-				i = s_testMotor;
-				printf("IN1=%d IN2=%d (expect 1 0)\r\n",
-					   (int)GPIO_ReadInputDataBit(s_motorDirPin[i][0].port, s_motorDirPin[i][0].pin),
-					   (int)GPIO_ReadInputDataBit(s_motorDirPin[i][1].port, s_motorDirPin[i][1].pin));
-				s_testTimer = now;
-				s_testState = ST2_RUN;
-			}
-			break;
-
-		case ST2_RUN:	// 再转950ms -> 停车打印增量
-			if ((uint32_t)(now - s_testTimer) >= 950)
-			{
-				Car_PostBrake(CAR_SRC_TEST);
-				delta = Encoder_ReadDelta(s_testMotor);
-				printf("M%d stop, encoder delta = %d\r\n", s_testMotor + 1, delta);
-				s_testTimer = now;
-				s_testState = ST2_REST;
-			}
-			break;
-
-		case ST2_REST:	// 停500ms -> 下一个电机, 全部测完进入阶段3
-			if ((uint32_t)(now - s_testTimer) >= 500)
-			{
-				s_testMotor++;
-				if (s_testMotor < MOTOR_NUM)
-				{
-					Encoder_ReadDelta(s_testMotor);
-					printf("M%d run... ", s_testMotor + 1);
-					Buzzer_Beep(2000, 50);
-					Car_PostPwm(CAR_SRC_TEST, s_testMotor, 300);
-					s_testTimer = now;
-					s_testState = ST2_SETTLE;
-				}
-				else
-				{
-					printf("[TEST 3/3] hand-turn each wheel in 10s, watch which counter moves\r\n");
-					for (i = 0; i < MOTOR_NUM; i++) Encoder_ClearTotal(i);
-					s_testSecond = 0;
-					s_testTimer  = now;
-					s_testState  = ST3_HAND;
-				}
-			}
-			break;
-
-		case ST3_HAND:	// 每秒打印一次累计值, 共10次
-			if ((uint32_t)(now - s_testTimer) >= 1000)
-			{
-				/* 每秒把编码器相关寄存器与引脚电平打一遍:
-				 * 手转轮子时如果 PA0/PA1/PA6/PA7 的 IDR 在变而 CNT 不变 -> 定时器/AF 问题;
-				 * 如果 IDR 都不变 -> 信号根本没进 MCU(线束/编码器供电/引脚被板载外设占死)。 */
-				Encoder_DiagDump();
-
-				printf("  total: ENC1=%ld ENC2=%ld ENC3=%ld ENC4=%ld\r\n",
-					   (long)Encoder_GetTotal(0), (long)Encoder_GetTotal(1),
-					   (long)Encoder_GetTotal(2), (long)Encoder_GetTotal(3));
-				s_testTimer = now;
-				if (++s_testSecond >= 10)
-				{
-					printf("[MOTOR TEST] done\r\n");
-					Car_TestLock(0);
-					s_testState = ST_IDLE;
-				}
-			}
-			break;
-
-		default:
-					Car_TestLock(0);
-					s_testState = ST_IDLE;
-			break;
-	}
+    switch (s_testState)
+    {
+        case ST_IDLE:
+            break;
+        case ST1_RUN:
+            if ((uint32_t)(now - s_testTimer) >= 2000)
+            {
+                int16_t d[4];
+                for (i = 0; i < MOTOR_NUM; i++) d[i] = Encoder_ReadDelta(i);
+                Car_PostBrake(CAR_SRC_TEST);
+                printf("[TEST 1/3] enc delta: M1=%d M2=%d M3=%d M4=%d\r\n", d[0], d[1], d[2], d[3]);
+                s_testTimer = now;
+                s_testState = ST1_REST;
+            }
+            break;
+        case ST1_REST:
+            if ((uint32_t)(now - s_testTimer) >= 1000)
+            {
+                printf("[TEST 2/3] each motor runs 1s @30%%PWM\r\n");
+                s_testMotor = 0;
+                Encoder_ReadDelta(s_testMotor);
+                printf("M%d run... ", s_testMotor + 1);
+                Buzzer_Beep(2000, 50);
+                Car_PostPwm(CAR_SRC_TEST, s_testMotor, 300);
+                s_testTimer = now;
+                s_testState = ST2_SETTLE;
+            }
+            break;
+        case ST2_SETTLE:
+            if ((uint32_t)(now - s_testTimer) >= 50)
+            {
+                i = s_testMotor;
+                printf("IN1=%d IN2=%d (expect 1 0)\r\n",
+                       (int)GPIO_ReadInputDataBit(s_motorDirPin[i][0].port, s_motorDirPin[i][0].pin),
+                       (int)GPIO_ReadInputDataBit(s_motorDirPin[i][1].port, s_motorDirPin[i][1].pin));
+                s_testTimer = now;
+                s_testState = ST2_RUN;
+            }
+            break;
+        case ST2_RUN:
+            if ((uint32_t)(now - s_testTimer) >= 950)
+            {
+                Car_PostBrake(CAR_SRC_TEST);
+                delta = Encoder_ReadDelta(s_testMotor);
+                printf("M%d stop, encoder delta = %d\r\n", s_testMotor + 1, delta);
+                s_testTimer = now;
+                s_testState = ST2_REST;
+            }
+            break;
+        case ST2_REST:
+            if ((uint32_t)(now - s_testTimer) >= 500)
+            {
+                s_testMotor++;
+                if (s_testMotor < MOTOR_NUM)
+                {
+                    Encoder_ReadDelta(s_testMotor);
+                    printf("M%d run... ", s_testMotor + 1);
+                    Buzzer_Beep(2000, 50);
+                    Car_PostPwm(CAR_SRC_TEST, s_testMotor, 300);
+                    s_testTimer = now;
+                    s_testState = ST2_SETTLE;
+                }
+                else
+                {
+                    printf("[TEST 3/3] hand-turn each wheel in 10s\r\n");
+                    for (i = 0; i < MOTOR_NUM; i++) Encoder_ClearTotal(i);
+                    s_testSecond = 0;
+                    s_testTimer = now;
+                    s_testState = ST3_HAND;
+                }
+            }
+            break;
+        case ST3_HAND:
+            if ((uint32_t)(now - s_testTimer) >= 1000)
+            {
+                Encoder_DiagDump();
+                printf(" total: ENC1=%ld ENC2=%ld ENC3=%ld ENC4=%ld\r\n",
+                       (long)Encoder_GetTotal(0), (long)Encoder_GetTotal(1),
+                       (long)Encoder_GetTotal(2), (long)Encoder_GetTotal(3));
+                s_testTimer = now;
+                if (++s_testSecond >= 10)
+                {
+                    printf("[MOTOR TEST] done\r\n");
+                    Car_TestLock(0);
+                    s_testState = ST_IDLE;
+                }
+            }
+            break;
+        default:
+            Car_TestLock(0);
+            s_testState = ST_IDLE;
+            break;
+    }
 }

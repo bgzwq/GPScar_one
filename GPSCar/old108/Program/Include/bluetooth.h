@@ -24,6 +24,15 @@
 #define BT_AF				GPIO_AF_USART2
 
 #define BT_LINE_BUF_SIZE	64		// 锟斤拷锟斤拷指锟筋缓锟藉长锟斤拷
+#define BT_TRACE_SIZE       64      // 原始收发监视环形缓冲
+
+/* 原始字节统计与协议统计分开: 任意字节都会计数, 不要求完整命令行 */
+typedef struct
+{
+    uint32_t rxBytes;
+    uint32_t txBytes;
+    uint32_t rxDropped;
+} BT_Status_TypeDef;
 
 /*---------------------- 锟斤拷锟斤拷锟斤拷锟斤拷 ----------------------------*/
 
@@ -33,5 +42,8 @@ void 	BT_SendString(char *str);				// 锟斤拷锟斤拷锟街凤拷锟斤拷
 void 	BT_SendData(uint8_t *data, uint16_t len);	// 锟斤拷锟斤拷锟斤拷锟捷匡拷
 uint8_t BT_ReadLine(char *buf, uint8_t maxLen);	// 锟斤拷取一锟斤拷指锟斤拷, 锟斤拷锟斤拷1锟斤拷锟斤拷锟斤拷
 uint8_t BT_ReadByte(uint8_t *byte);				// 锟斤拷取锟斤拷锟街斤拷, 锟斤拷锟斤拷1锟斤拷锟斤拷锟斤拷
+BT_Status_TypeDef *BT_GetStatus(void);
+/* 按时间顺序复制最近原始字节; tx=0读RX, tx=1读TX, 返回复制数量 */
+uint8_t BT_CopyTrace(uint8_t tx, uint8_t *out, uint8_t capacity);
 
 #endif //__BLUETOOTH_H

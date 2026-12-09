@@ -20,7 +20,8 @@
 #include "led.h"
 #include "usart.h"
 
-#include "K230.h"
+#include "arm_link.h"
+#include "pick_task.h"
 #include "bluetooth.h"
 #include "lidar.h"
 #include "estop.h"
@@ -34,13 +35,14 @@
 #include "car_led.h"
 #include "car_key.h"
 #include "mpu6050.h"
+#include "hmc5883l.h"
 #include "lcd_spi_154.h"
 #include "gps.h"
 
 #include "location.h"
 #include "navlog.h"
 #include "mapview.h"
-#include "map_collent.h"
+#include "map_store.h"
 
 /* Result of the MPU6050 probe, kept inside BSP so this file does not depend
  * on application globals. The application reads it through BSP_IsMpuReady(). */
@@ -64,13 +66,14 @@ void BSP_Init(void)
     /* ---- 2. debug and communication ------------------------------------ */
     LED_Init();             /* on-board LED (PC13)                          */
     Usart_Config();         /* USART1 debug console (PA9/PA10)              */
-    K230_Init();            /* USART1 RX for K230 vision frames             */
+    ArmLink_Init();         /* USART1 RX for arm/K230 5-byte frames          */
+    PickTask_Init();        /* body-side picking coordination state          */
     BT_Init();              /* USART2 ESP32: Bluetooth / WiFi / voice       */
     UARTHost_Init();
-    Lidar_Init();           /* USART3 LD19 lidar (PD8/PD9)                  */
+    Lidar_Init();           /* USART3 YDLIDAR X3Pro (PD8/PD9) + TIM9_CH1 PE5 */
 
     /* ---- 3. chassis and sensors ---------------------------------------- */
-    Estop_Init();           /* PE0 emergency input + PB1 motor STBY         */
+    Estop_Init();           /* PE0 emergency input + PG4 TB6612 STBY         */
     Car_Init();             /* motor PWM + encoders                         */
     SensorADC_Init();       /* power / brightness / humidity ADC            */
     Servo_Init();           /* servo (PB14)                                 */
@@ -78,16 +81,31 @@ void BSP_Init(void)
     Buzzer_Init();          /* buzzer (PF6)                                 */
     CarLED_Init();          /* body LEDs (PG0~PG3)                          */
     CarKey_Init();          /* body keys                                    */
-    s_mpuReady = (MPU6050_Init() == 0) ? 1 : 0;
-
+    {
+        uint8_t attempt;
+        s_mpuReady = 0;
+        for (attempt = 0; attempt < 3; attempt++)
+        {
+            if (MPU6050_Init() == 0)
+            {
+                s_mpuReady = 1;
+                break;
+            }
+            if (attempt < 2) Delay_ms(20);
+        }
+    }
+    HMC5883L_Init();        /* I2C2 HMC5883L (PB10/PB11)                    */
     /* ---- 4. display, positioning and navigation ------------------------ */
     SPI_LCD_Init();         /* LCD                                          */
     GPS_Init();             /* USART6 GPS (PG9/PG14)                        */
     Location_Init();        /* fusion positioning, needs ~0.6 s still time  */
 
-    NavLog_Init();          /* mount SD and open 0:/CARLOG/TRACK.CSV        */
+    /* SD mount moved to LogTask (background). A slow/bad/missing card used to
+     * block the whole boot here: SD_Init() can wait for minutes and the main
+     * UI never appeared. Now the UI and keys come up first, the card is
+     * mounted later by the lowest-priority task with a 5 s retry. */
     MapView_Init();         /* track + topology map view                    */
-    MapCollent_Init();      /* 200 semantic nodes + one 64x64 local grid    */
+    MiniMapStore_Init();    /* catalog + routes; one 32x32 @5cm working map  */
 	App_IwdgInit();         /* optional IWDG, no-op while APP_USE_IWDG == 0   */
 }
 

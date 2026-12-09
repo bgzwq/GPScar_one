@@ -516,6 +516,16 @@
               <FilePath>..\Drive\Include\mpu6050.h</FilePath>
             </File>
             <File>
+              <FileName>hmc5883l.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Drive\Source\hmc5883l.c</FilePath>
+            </File>
+            <File>
+              <FileName>hmc5883l.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Drive\Include\hmc5883l.h</FilePath>
+            </File>
+            <File>
               <FileName>sensor_adc.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Drive\Source\sensor_adc.c</FilePath>
@@ -761,14 +771,24 @@
               <FilePath>..\Program\Include\bluetooth.h</FilePath>
             </File>
             <File>
-              <FileName>K230.c</FileName>
+              <FileName>arm_link.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\Program\Source\K230.c</FilePath>
+              <FilePath>..\Program\Source\arm_link.c</FilePath>
             </File>
             <File>
-              <FileName>K230.h</FileName>
+              <FileName>arm_link.h</FileName>
               <FileType>5</FileType>
-              <FilePath>..\Program\Include\K230.h</FilePath>
+              <FilePath>..\Program\Include\arm_link.h</FilePath>
+            </File>
+            <File>
+              <FileName>pick_task.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Program\Source\pick_task.c</FilePath>
+            </File>
+            <File>
+              <FileName>pick_task.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Program\Include\pick_task.h</FilePath>
             </File>
             <File>
               <FileName>lanyacon.c</FileName>
@@ -779,6 +799,26 @@
               <FileName>lanyacon.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Program\Include\lanyacon.h</FilePath>
+            </File>
+            <File>
+              <FileName>task_lxp.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Program\Include\task_lxp.h</FilePath>
+            </File>
+            <File>
+              <FileName>task_lxp.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Program\Source\task_lxp.c</FilePath>
+            </File>
+            <File>
+              <FileName>push_return.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Program\Include\push_return.h</FilePath>
+            </File>
+            <File>
+              <FileName>push_return.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Program\Source\push_return.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -826,14 +866,14 @@
               <FilePath>..\Mid\Inc\menu.h</FilePath>
             </File>
             <File>
-              <FileName>map_collent.h</FileName>
+              <FileName>map_store.h</FileName>
               <FileType>5</FileType>
-              <FilePath>..\Mid\Inc\map_collent.h</FilePath>
+              <FilePath>..\Mid\Inc\map_store.h</FilePath>
             </File>
             <File>
-              <FileName>map_collent.c</FileName>
+              <FileName>map_store.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\Mid\Src\map_collent.c</FilePath>
+              <FilePath>..\Mid\Src\map_store.c</FilePath>
             </File>
           </Files>
         </Group>

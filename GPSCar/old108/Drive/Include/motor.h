@@ -53,9 +53,9 @@
 #define M4_IN2_PIN		GPIO_Pin_12
 
 /* 若某个电机实际转向与预期相反, 把对应宏改为 1 即可软件翻转 */
-#define MOTOR1_DIR_FLIP		0
+#define MOTOR1_DIR_FLIP		1
 #define MOTOR2_DIR_FLIP		0
-#define MOTOR3_DIR_FLIP		0
+#define MOTOR3_DIR_FLIP		1
 #define MOTOR4_DIR_FLIP		0
 
 /*---------------------- 函数声明 ----------------------------*/

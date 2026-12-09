@@ -9,12 +9,34 @@
 
 #include "diskio.h"		/* FatFs lower layer API */
 #include "sdio_sd.h"
+#include <string.h>
 
 #define SD_Card		0	//SD卡 
 #define SPI_Flash		1	//SPI Flash
 
 #define SD_BLOCKSIZE     512 
 extern  SD_CardInfo SDCardInfo;
+
+/*-----------------------------------------------------------------------*/
+/* 【为什么要有中转缓冲】                                                */
+/*   SDIO 走 DMA(内存字宽 + 突发4), 要求内存地址 4 字节对齐。FatFs 传进来 */
+/*   的 buff(win / FIL.buf / 栈上 bs[512])不保证对齐; 一旦不对齐, DMA 会   */
+/*   报传输错误, 完成标志永远不来 -> 只能靠超时退出, 表现为"插卡就卡住、   */
+/*   进不了主界面"。这里统一让 DMA 只读写这块对齐缓冲, 再 memcpy 过去。    */
+/*-----------------------------------------------------------------------*/
+static uint32_t s_sdBounce[SD_BLOCKSIZE / 4];
+
+/* 等卡空闲(st_ready)的循环上限: 卡被拔掉/出错时不会永久死等 */
+#define SD_READY_TIMEOUT  20000u
+
+static uint8_t SD_WaitReady(uint32_t timeout)
+{
+	while (SD_GetStatus() != SD_TRANSFER_OK)
+	{
+		if (timeout-- == 0) return 0;
+	}
+	return 1;
+}
 
 /*-----------------------------------------------------------------------*/
 /* Get Drive Status                                                      */
@@ -83,17 +105,26 @@ DRESULT disk_read (
 
 	switch (pdrv) {
 		
-		case SD_Card:		
-			SD_state=SD_ReadMultiBlocks(buff,sector*SD_BLOCKSIZE,SD_BLOCKSIZE,count);
-			if(SD_state==SD_OK)
+		case SD_Card:
+		{
+			UINT i;
+
+			for (i = 0; i < count; i++)
 			{
-				SD_state=SD_WaitReadOperation();
-				while(SD_GetStatus() != SD_TRANSFER_OK);
+				SD_state = SD_ReadMultiBlocks((uint8_t *)s_sdBounce,
+				                              (sector + i) * SD_BLOCKSIZE,
+				                              SD_BLOCKSIZE, 1);
+				if (SD_state != SD_OK) return RES_PARERR;
+
+				SD_state = SD_WaitReadOperation();
+				if (SD_state != SD_OK) return RES_PARERR;
+
+				if (!SD_WaitReady(SD_READY_TIMEOUT)) return RES_PARERR;
+
+				memcpy(buff + i * SD_BLOCKSIZE, s_sdBounce, SD_BLOCKSIZE);
 			}
-			if(SD_state==SD_OK)
-				return RES_OK;
-			else
-				return RES_PARERR;			
+			return RES_OK;
+		}
 
 		case SPI_Flash :
 			return RES_PARERR;
@@ -118,18 +149,26 @@ DRESULT disk_write (
 
 	switch (pdrv) {
 		
-		case SD_Card:						
-			SD_state=SD_WriteMultiBlocks((uint8_t *)buff,sector*SD_BLOCKSIZE,SD_BLOCKSIZE,count);
-			if(SD_state==SD_OK)
-			{
-				SD_state=SD_WaitWriteOperation();
-				while(SD_GetStatus() != SD_TRANSFER_OK);		
+		case SD_Card:
+		{
+			UINT i;
 
-				if(SD_state==SD_OK)
-					return RES_OK;
-				else
-					return RES_PARERR;
+			for (i = 0; i < count; i++)
+			{
+				memcpy(s_sdBounce, buff + i * SD_BLOCKSIZE, SD_BLOCKSIZE);
+
+				SD_state = SD_WriteMultiBlocks((uint8_t *)s_sdBounce,
+				                               (sector + i) * SD_BLOCKSIZE,
+				                               SD_BLOCKSIZE, 1);
+				if (SD_state != SD_OK) return RES_PARERR;
+
+				SD_state = SD_WaitWriteOperation();
+				if (SD_state != SD_OK) return RES_PARERR;
+
+				if (!SD_WaitReady(SD_READY_TIMEOUT)) return RES_PARERR;
 			}
+			return RES_OK;
+		}
 					
 		case SPI_Flash :
 			return RES_PARERR;

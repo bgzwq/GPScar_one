@@ -7,7 +7,7 @@
 	*
 >>>>> 文件说明：
 	*
-	*  1. USART6: TX=PG14, RX=PG9, 波特率9600 (可在gps.h中修改GPS_BaudRate)
+	*  1. USART6: TX=PG14, RX=PG9, 波特率115200 (可在gps.h中修改GPS_BaudRate)
 	*  2. 接收: DMA2 Stream2 Channel5 循环模式 + USART空闲中断,
 	*     中断中把DMA数据组帧为NMEA语句, 主循环调用GPS_Process()完成解析,
 	*     全程静态缓冲, 不使用动态内存
@@ -19,6 +19,7 @@
 ***/
 
 #include "gps.h"
+#include <string.h>
 
 /*---------------- 静态缓冲 (无动态内存) ----------------*/
 
@@ -45,6 +46,11 @@ static volatile uint16_t s_qDropped = 0;				// 队列满而丢弃的语句数
 
 static GPS_DataTypeDef s_gpsData;					// 定位数据
 static uint32_t s_rmcCount = 0;						// 已解析的RMC语句数(诊断GPS是否真的在定位)
+static uint32_t s_ggaCount = 0;
+static uint32_t s_checksumErrors = 0;
+static char s_lastGGA[GPS_LINE_BUF_SIZE];
+static char s_lastRMC[GPS_LINE_BUF_SIZE];
+static char s_talker[3] = {'-', '-', 0};
 
 /*---------------- DMA接收 ----------------*/
 
@@ -53,8 +59,13 @@ static void GPS_DmaDrain(void)
 {
 	uint16_t pos = (uint16_t)(GPS_DMA_BUF_SIZE - DMA_GetCurrDataCounter(GPS_DMA_STREAM));
 	uint8_t  byte;
+	uint16_t guard = 0;
 
-	while (s_dmaLastPos != pos)
+	/* 【死循环陷阱】同 lidar.c: 环形 DMA 回卷瞬间 NDTR 可能读到 0, pos 会等于
+	 * GPS_DMA_BUF_SIZE, 而 s_dmaLastPos 是取模的, 永远不相等 -> NavTask 死循环。
+	 * 本函数既在 USART6 空闲中断里调用, 又在 Location_Update() 里兜底调用。 */
+	if (pos >= GPS_DMA_BUF_SIZE) pos = 0;
+	while ((s_dmaLastPos != pos) && (++guard < GPS_DMA_BUF_SIZE))
 	{
 		byte = s_dmaBuf[s_dmaLastPos];
 		s_dmaLastPos = (uint16_t)((s_dmaLastPos + 1) % GPS_DMA_BUF_SIZE);
@@ -375,17 +386,22 @@ uint8_t GPS_Process(void)
 		s_qRd = (uint8_t)((s_qRd + 1) % GPS_LINE_QUEUE);
 		n++;
 
-		if (!GPS_CheckSumOk(msg)) continue;		// 校验和不对, 整条丢弃
+		if (!GPS_CheckSumOk(msg)) { s_checksumErrors++; continue; }		// 校验和不对, 整条丢弃
 
 		type = &msg[3];	// 跳过$和两位Talker ID, 兼容GP/GL/BD/GN
 
 		if (type[0] == 'G' && type[1] == 'G' && type[2] == 'A')
 		{
+            memcpy(s_lastGGA, msg, GPS_LINE_BUF_SIZE);
+            memcpy(s_talker, msg + 1, 2);
+            s_ggaCount++;
 			GPS_ParseGGA(msg);
 			s_gpsData.updated = 1;
 		}
 		else if (type[0] == 'R' && type[1] == 'M' && type[2] == 'C')
 		{
+            memcpy(s_lastRMC, msg, GPS_LINE_BUF_SIZE);
+            memcpy(s_talker, msg + 1, 2);
 			GPS_ParseRMC(msg);
 			s_gpsData.updated    = 1;
 			s_gpsData.fixUpdated = 1;	// RMC才是位置/有效性的权威来源
@@ -405,6 +421,12 @@ uint8_t GPS_Process(void)
 *				或者校验和/接线有问题, 那么GPS定位就不会生效。
 *
 *************************************************************************************************/
+uint32_t GPS_GetGgaCount(void) { return s_ggaCount; }
+uint32_t GPS_GetChecksumErrors(void) { return s_checksumErrors; }
+const char *GPS_GetLastGGA(void) { return s_lastGGA; }
+const char *GPS_GetLastRMC(void) { return s_lastRMC; }
+const char *GPS_GetTalker(void) { return s_talker; }
+
 uint32_t GPS_GetRmcCount(void)
 {
 	return s_rmcCount;
@@ -443,6 +465,14 @@ void GPS_SendString(char *str)
 	while (*str)
 	{
 		USART_SendData(GPS_USART, (uint8_t)*str++);
-		while (USART_GetFlagStatus(GPS_USART, USART_FLAG_TXE) == RESET);
+		{
+		/* 【超时保护】原来是无上限死等: 串口时钟/引脚异常时, 调用它的任务会永久停住。
+		 * 一帧最多几十字节, 正常永远走不到 10 万次上限。 */
+		uint32_t guard = 100000u;
+		while (USART_GetFlagStatus(GPS_USART, USART_FLAG_TXE) == RESET)
+		{
+			if (--guard == 0) break;
+		}
+	}
 	}
 }

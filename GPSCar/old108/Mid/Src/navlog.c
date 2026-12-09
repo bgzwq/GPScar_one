@@ -1,7 +1,7 @@
 /***
 	*************************************************************************************************
 	*	@file  	navlog.c
-	*	@brief  行程记录 / SD卡存储(FatFs): GPS轨迹点 + TRACK.CSV + MAP.BMP
+	*	@brief  行程记录 / SD卡存储(FatFs): GPS轨迹点 + TRACK.CSV + CARMAP/*.MAP + *.BMP
    *************************************************************************************************
    *  @description
 	*
@@ -22,7 +22,7 @@
 
 #include "navlog.h"
 #include "mapview.h"
-#include "map_collent.h"
+#include "map_store.h"
 #include <stdio.h>
 #include <string.h>
 #include "ff.h"
@@ -48,15 +48,110 @@ static uint32_t s_sinceSync = 0;					// 距上次f_sync写入的点数
 static float    s_totalM   = 0;						// 轨迹累计长度(m)
 static uint32_t s_csvRows  = 0;						// CSV累计行号(跨上电续写, 这里只统计本次)
 /* ---- 跨任务的作业请求与状态快照: UiTask 只写这几个标志, LogTask 负责执行 ---- */
-static volatile uint8_t s_saveReq;		// 1=请求保存地图(BMP + MAP.BIN)
+static volatile uint8_t s_saveReq;		// 1=请求保存地图(BMP + MiniMap)
 static volatile uint8_t s_infoReq;		// 1=请求刷新SD信息快照
 static volatile uint8_t s_clearReq;		// 1=请求清空RAM轨迹
 static volatile uint8_t s_syncReq;		// 1=请求CSV刷盘
+static volatile uint8_t s_newTaskReq;
+static uint16_t s_taskId = 1;
+static char s_taskDir[32] = "0:/TASK_1";
+static char s_logDir[64] = "0:/TASK_1/CARLOG";
+static char s_mapDir[64] = "0:/TASK_1/CARMAP";
+static char s_csvPath[80] = "0:/TASK_1/CARLOG/TRACK.CSV";
+static char s_bmpPath[80] = "0:/TASK_1/CARLOG/MAP.BMP";
+static char s_catalogPath[80] = "0:/TASK_1/CARMAP/CATALOG.BIN";
 static NavLog_Info_TypeDef s_info;		// 状态快照(NavLog_Service 写, 其它任务只读)
 
 static uint8_t  s_bmpRow[NAVLOG_BMP_MAX_W * 3];		// BMP行缓冲(静态, 避免占用栈)
 
 /*---------------------- 小工具 ----------------------------*/
+
+static void NavLog_SetTaskPaths(uint16_t taskId)
+{
+    s_taskId = taskId;
+    snprintf(s_taskDir, sizeof(s_taskDir), "0:/TASK_%u", (unsigned)taskId);
+    snprintf(s_logDir, sizeof(s_logDir), "%s/CARLOG", s_taskDir);
+    snprintf(s_mapDir, sizeof(s_mapDir), "%s/CARMAP", s_taskDir);
+    snprintf(s_csvPath, sizeof(s_csvPath), "%s/TRACK.CSV", s_logDir);
+    snprintf(s_bmpPath, sizeof(s_bmpPath), "%s/MAP.BMP", s_logDir);
+    snprintf(s_catalogPath, sizeof(s_catalogPath), "%s/CATALOG.BIN", s_mapDir);
+    MiniMapStore_SetMapDirectory(s_mapDir);
+}
+
+uint16_t NavLog_GetTaskId(void) { return s_taskId; }
+const char *NavLog_GetTaskDir(void) { return s_taskDir; }
+const char *NavLog_GetMapDir(void) { return s_mapDir; }
+const char *NavLog_GetBmpPath(void) { return s_bmpPath; }
+
+static uint8_t NavLog_EnsureDir(const char *path)
+{
+    FRESULT fr = f_mkdir(path);
+    return fr == FR_OK || fr == FR_EXIST;
+}
+
+static uint8_t NavLog_ParseTaskName(const char *name, uint16_t *taskId)
+{
+    uint32_t value = 0;
+    const char *p = name;
+    if (strncmp(p, "TASK_", 5) != 0) return 0;
+    p += 5;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p)
+    {
+        if (*p < '0' || *p > '9') return 0;
+        value = value * 10u + (uint32_t)(*p - '0');
+        if (value > 65535u) return 0;
+        p++;
+    }
+    if (!value) return 0;
+    *taskId = (uint16_t)value;
+    return 1;
+}
+
+static uint16_t NavLog_FindLatestTask(void)
+{
+    DIR dir;
+    FILINFO info;
+    uint16_t latest = 0;
+    uint16_t id;
+    if (f_opendir(&dir, "0:") != FR_OK) return 1;
+    while (f_readdir(&dir, &info) == FR_OK && info.fname[0])
+    {
+        if ((info.fattrib & AM_DIR) && NavLog_ParseTaskName(info.fname, &id) && id > latest)
+            latest = id;
+    }
+    f_closedir(&dir);
+    return latest ? latest : 1;
+}
+
+static void NavLog_MigrateLegacy(void)
+{
+    static const char *const names[2] = {"CARMAP", "CARLOG"};
+    FILINFO info;
+    FRESULT fr;
+    uint8_t status = 1;
+    uint8_t i;
+    char source[24];
+    char target[64];
+
+    fr = f_mkdir("0:/TASK_1");
+    if (fr != FR_OK && fr != FR_EXIST) status = 2;
+    for (i = 0; i < 2; i++)
+    {
+        snprintf(source, sizeof(source), "0:/%s", names[i]);
+        snprintf(target, sizeof(target), "0:/TASK_1/%s", names[i]);
+        fr = f_stat(source, &info);
+        if (fr == FR_NO_FILE) continue;
+        if (fr != FR_OK || f_stat(target, &info) == FR_OK)
+        {
+            status = 2;
+            continue;
+        }
+        fr = f_rename(source, target);
+        if (fr != FR_OK) status = 2;
+    }
+    s_info.migration = status;
+}
 
 static uint8_t NavLog_OpenCsv(void)
 {
@@ -70,10 +165,10 @@ static uint8_t NavLog_OpenCsv(void)
 		s_csvOpen = 0;
 	}
 
-	fr = f_open(&s_csv, NAVLOG_CSV_PATH, FA_WRITE | FA_OPEN_APPEND);
+	fr = f_open(&s_csv, s_csvPath, FA_WRITE | FA_OPEN_APPEND);
 	if (fr != FR_OK)
 	{
-		printf("[NAV] open %s failed: %d\r\n", NAVLOG_CSV_PATH, (int)fr);
+		printf("[NAV] open %s failed: %d\r\n", s_csvPath, (int)fr);
 		return 0;
 	}
 	s_csvOpen = 1;
@@ -123,7 +218,7 @@ static void NavLog_E7ToText(int32_t e7, char *out, uint8_t outSize)
 *
 *	返 回 值:	1 - SD卡可用(已挂载, 目录与CSV文件已就绪); 0 - 无SD卡/挂载失败
 *
-*	函数功能:	挂载SD卡, 建 CARLOG 目录, 以追加方式打开 TRACK.CSV 并写表头
+*	函数功能:	挂载SD卡, 选择 TASK_n, 建 CARLOG/CARMAP 目录, 以追加方式打开 TRACK.CSV 并写表头
 *
 *	说    明:	SD_Init() 首次上卡比较慢(几百ms), 请在开机初始化阶段调用。
 *				即使返回0, 轨迹依然会在RAM里记录并能在LCD地图页显示。
@@ -131,39 +226,42 @@ static void NavLog_E7ToText(int32_t e7, char *out, uint8_t outSize)
 *************************************************************************************************/
 uint8_t NavLog_Init(void)
 {
-	FRESULT fr;
-	DIR     dir;
+    FRESULT fr;
+    MiniMapTile_TypeDef *active;
+    char mapPath[80];
 
-	/* 1. 挂载 */
-	fr = f_mount(&s_fs, "0:", 1);
-	if (fr != FR_OK)
-	{
-		printf("[NAV] f_mount failed: %d (no SD card?)\r\n", (int)fr);
-		return 0;
-	}
-	s_sdMounted = 1;
+    fr = f_mount(&s_fs, "0:", 1);
+    if (fr != FR_OK)
+    {
+        printf("[NAV] f_mount failed: %d (no SD card?)\r\n", (int)fr);
+        return 0;
+    }
+    s_sdMounted = 1;
 
-	/* 2. 建立 CARLOG 目录(已存在会返回 FR_EXIST, 属正常) */
-	fr = f_opendir(&dir, NAVLOG_DIR);
-	if (fr == FR_OK)
-	{
-		f_closedir(&dir);
-	}
-	else
-	{
-		fr = f_mkdir(NAVLOG_DIR);
-		if (fr != FR_OK && fr != FR_EXIST)
-		{
-			printf("[NAV] mkdir %s failed: %d\r\n", NAVLOG_DIR, (int)fr);
-			return 0;
-		}
-	}
+    NavLog_MigrateLegacy();
+    NavLog_SetTaskPaths(NavLog_FindLatestTask());
+    if (!NavLog_EnsureDir(s_taskDir) || !NavLog_EnsureDir(s_logDir) ||
+        !NavLog_EnsureDir(s_mapDir)) return 0;
 
-	/* 3. 追加方式打开CSV并写表头 */
-	if (!NavLog_OpenCsv()) return 0;
+    if (MiniMapStore_GetStatus()->visitedCells <= 1)
+    {
+        MiniMapStore_SetIoBusy(1);
+        if (MiniMapStore_LoadCatalog(s_catalogPath))
+        {
+            active = MiniMapStore_GetActive();
+            if (active)
+            {
+                snprintf(mapPath, sizeof(mapPath), "%s/%s", s_mapDir, active->info.fileName);
+                if (!MiniMapStore_LoadActive(active->info.id, mapPath))
+                    printf("[NAV] active map load failed: %s\r\n", mapPath);
+            }
+        }
+        MiniMapStore_SetIoBusy(0);
+    }
 
-	printf("[NAV] SD ok, log -> %s\r\n", NAVLOG_CSV_PATH);
-	return 1;
+    if (!NavLog_OpenCsv()) return 0;
+    printf("[NAV] SD ok, TASK_%u log -> %s\r\n", (unsigned)s_taskId, s_csvPath);
+    return 1;
 }
 
 /*---------------------- 轨迹记录 ----------------------------*/
@@ -367,7 +465,7 @@ void NavLog_Sync(void)
 *
 *	返 回 值:	1 - 成功; 0 - 失败(无SD卡/写错误)
 *
-*	函数功能:	把1bpp位图写成 24位BMP 文件(0:/CARLOG/MAP.BMP)
+*	函数功能:	把1bpp位图写成 24位BMP 文件(当前 TASK_n/CARMAP/<name>.BMP)
 *
 *	说    明:	1. 逐行写, 只需要一行(708B)的静态缓冲, 不占大内存
 *				2. BMP像素是BGR顺序且自下而上存放, 这里已处理好
@@ -375,7 +473,7 @@ void NavLog_Sync(void)
 *				   一两百毫秒(用户主动按键触发, 可接受)
 *
 *************************************************************************************************/
-uint8_t NavLog_WriteBmp1bpp(const uint8_t *bits, uint16_t w, uint16_t h,
+uint8_t NavLog_WriteBmp1bppAs(const char *path, const uint8_t *bits, uint16_t w, uint16_t h,
                             uint32_t fg, uint32_t bg)
 {
 	FIL     f;
@@ -418,10 +516,10 @@ uint8_t NavLog_WriteBmp1bpp(const uint8_t *bits, uint16_t w, uint16_t h,
 	NavLog_PutU32(&hdr[46], 0);
 	NavLog_PutU32(&hdr[50], 0);
 
-	fr = f_open(&f, NAVLOG_BMP_PATH, FA_WRITE | FA_CREATE_ALWAYS);
+	fr = f_open(&f, path ? path : s_bmpPath, FA_WRITE | FA_CREATE_ALWAYS);
 	if (fr != FR_OK)
 	{
-		printf("[NAV] create %s failed: %d\r\n", NAVLOG_BMP_PATH, (int)fr);
+		printf("[NAV] create %s failed: %d\r\n", path ? path : s_bmpPath, (int)fr);
 		return 0;
 	}
 
@@ -459,8 +557,14 @@ uint8_t NavLog_WriteBmp1bpp(const uint8_t *bits, uint16_t w, uint16_t h,
 	f_close(&f);
 
 	printf("[NAV] map saved: %s (%lux%u, %lu bytes)\r\n",
-	       NAVLOG_BMP_PATH, (unsigned long)w, (unsigned)h, (unsigned long)fileSize);
+	       path ? path : s_bmpPath, (unsigned long)w, (unsigned)h, (unsigned long)fileSize);
 	return 1;
+}
+
+uint8_t NavLog_WriteBmp1bpp(const uint8_t *bits, uint16_t w, uint16_t h,
+                            uint32_t fg, uint32_t bg)
+{
+    return NavLog_WriteBmp1bppAs(s_bmpPath, bits, w, h, fg, bg);
 }
 /*---------------------- 跨任务作业 / 状态快照实现 ----------------------------*/
 
@@ -473,6 +577,11 @@ uint8_t NavLog_WriteBmp1bpp(const uint8_t *bits, uint16_t w, uint16_t h,
 static void NavLog_RefreshInfo(uint32_t now)
 {
 	FILINFO fno;
+    MiniMapTile_TypeDef *active = MiniMapStore_GetActive();
+    char mapPath[80];
+    char bmpPath[80];
+    char base[MINIMAP_FILE_NAME_SIZE];
+    char *dot;
 	DWORD   freeClusters = 0;
 	FATFS  *fs = 0;
 
@@ -487,9 +596,18 @@ static void NavLog_RefreshInfo(uint32_t now)
 
 	if (s_sdOk)
 	{
-		if (f_stat((char *)NAVLOG_CSV_PATH, &fno) == FR_OK) s_info.csvSize = (uint32_t)fno.fsize;
-		if (f_stat((char *)NAVLOG_BMP_PATH, &fno) == FR_OK) s_info.bmpSize = (uint32_t)fno.fsize;
-		if (f_stat("0:/CARMAP/MAP.BIN", &fno) == FR_OK)     s_info.mapSize = (uint32_t)fno.fsize;
+		if (f_stat((char *)s_csvPath, &fno) == FR_OK) s_info.csvSize = (uint32_t)fno.fsize;
+	    if (active)
+    {
+        snprintf(mapPath, sizeof(mapPath), "%s/%s", s_mapDir, active->info.fileName);
+        strncpy(base, active->info.fileName, sizeof(base) - 1);
+        base[sizeof(base) - 1] = 0;
+        dot = strrchr(base, '.');
+        if (dot) *dot = 0;
+        snprintf(bmpPath, sizeof(bmpPath), "%s/%s.BMP", s_mapDir, base);
+        if (f_stat(mapPath, &fno) == FR_OK) s_info.mapSize = (uint32_t)fno.fsize;
+        if (f_stat(bmpPath, &fno) == FR_OK) s_info.bmpSize = (uint32_t)fno.fsize;
+    }
 		if (f_getfree("0:", &freeClusters, &fs) == FR_OK && fs != 0)
 			s_info.freeMb = (uint32_t)(freeClusters * fs->csize / 2048);
 	}
@@ -499,20 +617,60 @@ static void NavLog_RefreshInfo(uint32_t now)
 /*************************************************************************************************
 *	函 数 名:	NavLog_DoSaveMap
 *
-*	函数功能:	保存地图(BMP + 拓扑 MAP.BIN) —— 只在 LogTask 里执行
+*	函数功能:	保存地图(BMP + 拓扑 MiniMap) —— 只在 LogTask 里执行
 *
 *************************************************************************************************/
 static void NavLog_DoSaveMap(void)
 {
-	uint8_t okBmp, okMap;
+    uint8_t okBmp = 0, okMap = 0, okCatalog = 0, attempt;
+    MiniMapTile_TypeDef *active = MiniMapStore_GetActive();
+    char mapPath[80];
+    char bmpPath[80];
+    char base[MINIMAP_FILE_NAME_SIZE];
+    char *dot;
 
-	s_info.saveBusy = 1;
-	okMap = map_write_SD(0, "0:/CARMAP/MAP.BIN") ? 1 : 0;
-	okBmp = MapView_SaveToSd() ? 1 : 0;
-	s_info.saveResult = (okBmp && okMap) ? 1 : 2;
-	s_info.saveMs     = Get_Ms();
-	s_info.saveBusy   = 0;
-	printf("[NAV] save map: bmp=%u bin=%u\r\n", (unsigned)okBmp, (unsigned)okMap);
+    MiniMapStore_SetIoBusy(1);
+    s_info.saveBusy = 1;
+    s_info.saveMapError = FR_OK;
+    s_info.saveCatalogError = FR_OK;
+    s_info.saveBmpError = FR_OK;
+    if (active && s_sdOk)
+    {
+        for (attempt = 0; attempt < 32; attempt++)
+        {
+            snprintf(mapPath, sizeof(mapPath), "%s/%s", s_mapDir, active->info.fileName);
+            okMap = MiniMapStore_SaveActive(mapPath);
+            if (okMap) break;
+            s_info.saveMapError = MiniMapStore_GetLastIoResult();
+            if (s_info.saveMapError != FR_EXIST) break;
+            MiniMapStore_MakeActiveFileNameUnique();
+        }
+        if (okMap)
+        {
+            s_info.saveMapError = FR_OK;
+            strncpy(base, active->info.fileName, sizeof(base) - 1);
+            base[sizeof(base) - 1] = 0;
+            dot = strrchr(base, '.');
+            if (dot) *dot = 0;
+            snprintf(bmpPath, sizeof(bmpPath), "%s/%s.BMP", s_mapDir, base);
+            okBmp = MapView_SaveToSdAs(bmpPath) ? 1 : 0;
+        }
+    }
+    else
+    {
+        s_info.saveMapError = s_sdOk ? FR_NO_FILE : FR_NOT_READY;
+        s_info.saveBmpError = s_info.saveMapError;
+    }
+    if (s_sdOk) okCatalog = MiniMapStore_SaveCatalog(s_catalogPath);
+    if (!okCatalog) s_info.saveCatalogError = FR_DISK_ERR;
+    if (!okBmp && s_info.saveBmpError == FR_OK) s_info.saveBmpError = FR_DISK_ERR;
+    s_info.saveResult = (okBmp && okMap && okCatalog) ? 1 : 2;
+    s_info.saveMs = Get_Ms();
+    s_info.saveBusy = 0;
+    MiniMapStore_SetIoBusy(0);
+    printf("[NAV] save map: bmp=%u map=%u catalog=%u file=%s\r\n",
+           (unsigned)okBmp, (unsigned)okMap, (unsigned)okCatalog,
+           active ? active->info.fileName : "NONE");
 }
 
 /*************************************************************************************************
@@ -521,8 +679,116 @@ static void NavLog_DoSaveMap(void)
 *	函数功能:	【供任意任务调用】挂作业请求 / 读状态快照, 都不碰 FatFs
 *
 *************************************************************************************************/
+static void NavLog_DoNewTask(void)
+{
+    uint16_t nextId = s_taskId;
+    FRESULT fr = FR_OK;
+    char newTaskDir[32];
+    char newLogDir[64];
+    char newMapDir[64];
+
+    MiniMapStore_SetIoBusy(1);
+    s_info.taskError = FR_OK;
+    if (!s_sdOk)
+    {
+        fr = FR_NOT_READY;
+        goto fail;
+    }
+    if (MiniMapStore_GetActive())
+    {
+        MiniMapStore_SetIoBusy(0);
+        NavLog_DoSaveMap();
+        MiniMapStore_SetIoBusy(1);
+        if (s_info.saveMapError != FR_OK || s_info.saveCatalogError != FR_OK)
+        {
+            fr = s_info.saveMapError != FR_OK ? (FRESULT)s_info.saveMapError : FR_DISK_ERR;
+            goto fail;
+        }
+    }
+    if (s_csvOpen)
+    {
+        if (s_sdOk) f_sync(&s_csv);
+        f_close(&s_csv);
+        s_csvOpen = 0;
+    }
+    if (s_taskId == 65535u)
+    {
+        fr = FR_INVALID_PARAMETER;
+        goto fail;
+    }
+
+    nextId = (uint16_t)(s_taskId + 1u);
+    snprintf(newTaskDir, sizeof(newTaskDir), "0:/TASK_%u", (unsigned)nextId);
+    snprintf(newLogDir, sizeof(newLogDir), "%s/CARLOG", newTaskDir);
+    snprintf(newMapDir, sizeof(newMapDir), "%s/CARMAP", newTaskDir);
+    fr = f_mkdir(newTaskDir);
+    if (fr != FR_OK && fr != FR_EXIST) goto fail;
+    fr = f_mkdir(newLogDir);
+    if (fr != FR_OK && fr != FR_EXIST) goto fail;
+    fr = f_mkdir(newMapDir);
+    if (fr != FR_OK && fr != FR_EXIST) goto fail;
+
+    NavLog_SetTaskPaths(nextId);
+    MiniMapStore_Init();
+    s_count = 0;
+    s_lastSeq = 0;
+    s_lastPtMs = 0;
+    s_reject = 0;
+    s_rejectRun = 0;
+    s_sinceSync = 0;
+    s_totalM = 0.0f;
+    s_csvRows = 0;
+    s_clearReq = 0;
+    s_saveReq = 0;
+    s_info.points = 0;
+    s_info.rejected = 0;
+    s_info.distanceM = 0.0f;
+    s_info.csvSize = 0;
+    s_info.bmpSize = 0;
+    s_info.mapSize = 0;
+    s_info.saveResult = 0;
+    MapView_NotifyCleared();
+
+    s_sdOk = 0;
+    if (!NavLog_OpenCsv())
+    {
+        fr = FR_DISK_ERR;
+        goto fail;
+    }
+    if (!MiniMapStore_SaveCatalog(s_catalogPath))
+    {
+        fr = FR_DISK_ERR;
+        goto fail;
+    }
+    s_info.taskResult = 1;
+    s_info.taskError = FR_OK;
+    s_info.taskMs = Get_Ms();
+    s_info.taskBusy = 0;
+    s_infoReq = 1;
+    MiniMapStore_SetIoBusy(0);
+    return;
+
+fail:
+    if (!s_csvOpen && s_sdOk) NavLog_OpenCsv();
+    s_info.taskResult = 2;
+    s_info.taskError = fr == FR_OK ? FR_DISK_ERR : (uint8_t)fr;
+    s_info.taskMs = Get_Ms();
+    s_info.taskBusy = 0;
+    MiniMapStore_SetIoBusy(0);
+}
+
+void NavLog_RequestNewTask(void)
+{
+    if (s_info.taskBusy) return;
+    s_info.taskBusy = 1;
+    s_info.taskResult = 0;
+    s_newTaskReq = 1;
+}
+
 void NavLog_RequestSaveMap(void)
 {
+    s_info.saveBusy = 1;
+    s_info.saveResult = 0;
 	s_saveReq = 1;
 }
 
@@ -557,9 +823,15 @@ void NavLog_Service(void)
 		s_totalM    = 0.0f;
 		s_rejectRun = 0;
 		s_lastPtMs  = 0;
+        MiniMapStore_SetIoBusy(1);
+        MiniMapStore_ClearCells();
+        MiniMapStore_SetIoBusy(0);
 		s_info.points    = 0;
 		s_info.distanceM = 0.0f;
+        s_info.saveResult = 0;
 	}
+
+	MiniMapStore_ServiceCross();
 
 	/* 2) CSV 刷盘 */
 	if (s_syncReq)
@@ -569,7 +841,13 @@ void NavLog_Service(void)
 	}
 
 	/* 3) 保存地图(原来在 UiTask 里直接调 FatFs, 现在挪到这里) */
-	if (s_saveReq)
+	if (s_newTaskReq)
+	{
+		s_newTaskReq = 0;
+		s_saveReq = 0;
+		NavLog_DoNewTask();
+	}
+	else if (s_saveReq)
 	{
 		s_saveReq = 0;
 		NavLog_DoSaveMap();

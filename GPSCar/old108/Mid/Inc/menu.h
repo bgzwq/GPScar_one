@@ -31,6 +31,7 @@ extern float g_distFixed;
 extern float g_distRadar;
 extern float g_servoAngle;
 extern MPU6050_DataTypeDef g_mpu;
+extern uint8_t g_task_lxp;//Ãÿ ‚»ŒŒÒ±‡∫≈
 
 void App_SwitchMode(void);
 void App_SetMode(WorkMode_TypeDef mode);
@@ -39,5 +40,6 @@ void Menu_KeyProcess(void);
 void Menu_Refresh(void);
 const char *Menu_GetModeName(void);
 void Menu_MapSave(void);
+uint8_t Menu_IsSelfTestActive(void);
 
 #endif

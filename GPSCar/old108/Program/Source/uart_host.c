@@ -7,16 +7,26 @@
 #include "location.h"
 #include "gps.h"
 #include "lidar.h"
-#include "map_collent.h"
+#include "task_lxp.h"
+#include "pick_task.h"
+#include "map_store.h"
 #include "sensor_adc.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
+#define UART_HOST_FRAME_HEAD 0xA5
+#define UART_HOST_FRAME_TAIL 0x5A
+
 static UARTHost_Status_TypeDef s_status;
 static char s_line[UART_HOST_LINE_SIZE];
 static uint16_t s_lineLength;
 static uint8_t s_discardLine;
+static uint8_t s_frameState;
+static uint8_t s_frameLength;
+static uint8_t s_frameIndex;
+static uint32_t s_frameMs;
+static char s_framePayload[UART_HOST_LINE_SIZE + 1];
 
 static int UARTHost_Value(const char *line, const char *key, char *out, uint16_t size)
 {
@@ -84,13 +94,17 @@ uint8_t Command_Exec(const char *line, const char *source)
     if (hasCommand)
     {
         strcpy(value, command);
-        if (!strcmp(value, "goto_node"))
+        if (!strcmp(value, "key") && UARTHost_Value(line, "\"v\":", value, sizeof(value)))
+        {
+            ok = SpecialTask_OnBluetoothKey((uint8_t)strtoul(value, 0, 0));
+        }
+        else if (!strcmp(value, "goto_node"))
         {
             uint16_t id = 0;
-            MapPath_TypeDef path;
-            minimap *start = MapCollent_GetByIndex(0);
+            MiniMapPath_TypeDef path;
+            MiniMapTile_TypeDef *start = MiniMapStore_GetActive();
             if (UARTHost_Value(line, "\"id\":", value, sizeof(value))) id = (uint16_t)strtoul(value, 0, 0);
-            ok = start && MapCollent_Plan(start->id, id, &path);
+            ok = start && MiniMapStore_PlanMaps(start->info.id, id, &path);
             if (ok) App_SetMode(MODE_PATROL);
         }
         else if (!strcmp(value, "mode") && UARTHost_Value(line, "\"v\":", value, sizeof(value)))
@@ -116,13 +130,27 @@ uint8_t Command_Exec(const char *line, const char *source)
                 UARTHost_Value(line, "\"type\":", type, sizeof(type));
                 if (UARTHost_Value(line, "\"x\":", value, sizeof(value))) x = (int16_t)(atof(value) * 100.0f);
                 if (UARTHost_Value(line, "\"y\":", value, sizeof(value))) y = (int16_t)(atof(value) * 100.0f);
-                ok = MapCollent_AddNode(x, y, 0,
-                    !strcmp(type, "PARK") ? MAP_PARK : !strcmp(type, "UNLOAD") ? MAP_UNLOAD :
-                    !strcmp(type, "INSPECT") ? MAP_INSPECT : !strcmp(type, "TARGET") ? MAP_TARGET : MAP_WAYPOINT,
-                    type) != 0;
+                MiniMapTile_TypeDef *map = MiniMapStore_CreateMap(type, "",
+                    (int16_t)(x / (MINIMAP_W * MINIMAP_CELL_CM)),
+                    (int16_t)(y / (MINIMAP_H * MINIMAP_CELL_CM)));
+                if (map) snprintf(map->info.fileName, sizeof(map->info.fileName),
+                                  "M%04u.MAP", (unsigned)map->info.id);
+                ok = map != 0;
             }
             else if (!strcmp(value, "del") && UARTHost_Value(line, "\"id\":", value, sizeof(value)))
-                ok = MapCollent_DeleteNode((uint16_t)strtoul(value, 0, 0));
+                ok = MiniMapStore_DeleteMap((uint16_t)strtoul(value, 0, 0));
+        }
+        else if (!strcmp(value, "pick"))
+        {
+            uint8_t type = 1, nums = 1, flags = 0;
+            char detail[48];
+            if (UARTHost_Value(line, "\"type\":", value, sizeof(value))) type = (uint8_t)strtoul(value, 0, 0);
+            if (UARTHost_Value(line, "\"nums\":", value, sizeof(value))) nums = (uint8_t)strtoul(value, 0, 0);
+            if (UARTHost_Value(line, "\"flags\":", value, sizeof(value))) flags = (uint8_t)strtoul(value, 0, 0);
+            ok = PickTask_Start(type, nums, flags);
+            snprintf(detail, sizeof(detail), "type=%u nums=%u flags=%u r=%u", type, nums, flags, ok);
+            UARTHost_SendEvent(ok == 1 ? "PICK_START" : (ok == 2 ? "PICK_DUP" : "PICK_REJECT"), detail);
+            ok = ok != 0;
         }
         else if (!strcmp(value, "ask"))
         {
@@ -152,6 +180,31 @@ void UARTHost_Init(void)
     memset(&s_status, 0, sizeof(s_status));
     s_lineLength = 0;
     s_discardLine = 0;
+    s_frameState = 0;
+    s_frameLength = 0;
+    s_frameIndex = 0;
+    s_frameMs = 0;
+}
+
+static void UARTHost_ExecuteFrame(uint32_t now)
+{
+    s_status.rxFrames++;
+    s_status.lastRxMs = now;
+    if (s_frameLength == 3)
+    {
+        LanyaCon_Feed(LANYA_FRAME_HEAD);
+        LanyaCon_Feed((uint8_t)s_framePayload[0]);
+        LanyaCon_Feed((uint8_t)s_framePayload[1]);
+        LanyaCon_Feed((uint8_t)s_framePayload[2]);
+        LanyaCon_Feed(LANYA_FRAME_TAIL);
+        return;
+    }
+    if (!s_frameLength) return;
+    memcpy(s_line, s_framePayload, s_frameLength);
+    s_line[s_frameLength] = 0;
+    strncpy(s_status.lastRx, s_line, sizeof(s_status.lastRx) - 1);
+    s_status.lastRx[sizeof(s_status.lastRx) - 1] = 0;
+    Command_Exec(s_line, "ESP");
 }
 
 void UARTHost_Process(uint32_t now)
@@ -159,7 +212,62 @@ void UARTHost_Process(uint32_t now)
     uint8_t byte;
     while (BT_ReadByte(&byte))
     {
-        if (LanyaCon_Feed(byte)) { s_status.lastRxMs = now; continue; }
+        if (!s_frameState && s_lineLength == 0 && byte == UART_HOST_FRAME_HEAD)
+        {
+            s_frameState = 1;
+            s_frameIndex = 0;
+            s_frameMs = now;
+            continue;
+        }
+        if (s_frameState)
+        {
+            if (s_frameIndex >= sizeof(s_framePayload))
+            {
+                s_status.rxFrameErrors++;
+                s_frameState = 0;
+                s_frameIndex = 0;
+                continue;
+            }
+            s_framePayload[s_frameIndex++] = (char)byte;
+            if (s_frameIndex == 1)
+            {
+                s_frameLength = byte;
+                continue;
+            }
+            if (s_frameIndex == 4 && s_framePayload[3] == (char)UART_HOST_FRAME_TAIL)
+            {
+                s_status.rxFrames++;
+                s_status.lastRxMs = now;
+                LanyaCon_Feed(LANYA_FRAME_HEAD);
+                LanyaCon_Feed((uint8_t)s_framePayload[0]);
+                LanyaCon_Feed((uint8_t)s_framePayload[1]);
+                LanyaCon_Feed((uint8_t)s_framePayload[2]);
+                LanyaCon_Feed(LANYA_FRAME_TAIL);
+                s_frameState = 0;
+                s_frameIndex = 0;
+                continue;
+            }
+            if (s_frameLength < UART_HOST_LINE_SIZE &&
+                s_frameIndex == (uint16_t)s_frameLength + 2)
+            {
+                if (byte == UART_HOST_FRAME_TAIL)
+                {
+                    memmove(s_framePayload, s_framePayload + 1, s_frameLength);
+                    UARTHost_ExecuteFrame(now);
+                }
+                else s_status.rxFrameErrors++;
+                s_frameState = 0;
+                s_frameIndex = 0;
+                continue;
+            }
+            if (s_frameLength >= UART_HOST_LINE_SIZE && s_frameIndex == 4)
+            {
+                s_status.rxFrameErrors++;
+                s_frameState = 0;
+                s_frameIndex = 0;
+            }
+            continue;
+        }
         if (byte == '\r' || byte == '\n')
         {
             if (s_lineLength)
@@ -187,6 +295,12 @@ void UARTHost_Process(uint32_t now)
             else { s_discardLine = 1; s_lineLength = 0; s_status.rxErrors++; }
         }
     }
+    if (s_frameState && (uint32_t)(now - s_frameMs) > 200)
+    {
+        s_status.rxFrameErrors++;
+        s_frameState = 0;
+        s_frameIndex = 0;
+    }
     LanyaCon_Task(now);
 }
 
@@ -196,15 +310,16 @@ void UARTHost_SendEvent(const char *event, const char *detail)
     if (detail) snprintf(line, sizeof(line), "{\"ev\":\"%s\",\"detail\":\"%s\"}\r\n", event, detail);
     else
     {
-        minimap *node;
+        MiniMapTile_TypeDef *map;
         uint16_t i;
-        snprintf(line, sizeof(line), "{\"ev\":\"%s\",\"nodes\":%u}\r\n", event, MapCollent_GetCount());
+        snprintf(line, sizeof(line), "{\"ev\":\"%s\",\"maps\":%u}\r\n", event, MiniMapStore_GetCount());
         UARTHost_Write(line);
-        for (i = 0; i < MapCollent_GetCount(); i++)
+        for (i = 0; i < MiniMapStore_GetCount(); i++)
         {
-            node = MapCollent_GetByIndex(i);
-            snprintf(line, sizeof(line), "{\"node\":%u,\"x\":%d,\"y\":%d,\"type\":\"%s\"}\r\n",
-                     node->id, node->x, node->y, MapCollent_GetTypeName(node->type));
+            map = MiniMapStore_GetByIndex(i);
+            snprintf(line, sizeof(line), "{\"map\":%u,\"name\":\"%s\",\"file\":\"%s\",\"sign\":[%d,%d]}\r\n",
+                     map->info.id, map->info.name, map->info.fileName,
+                     map->info.sign[0], map->info.sign[1]);
             UARTHost_Write(line);
         }
         return;
@@ -216,13 +331,17 @@ void UARTHost_SendTelemetry(uint32_t now)
 {
     Location_DataTypeDef *loc = Location_GetData();
     GPS_DataTypeDef *gps = GPS_GetData();
-    char line[300];
+    const MiniMapStatus_TypeDef *mmap = MiniMapStore_GetStatus();
+    MiniMapTile_TypeDef *activeMap = MiniMapStore_GetActive();
+    uint16_t mapId = activeMap ? activeMap->info.id : 0xFFFFu;
+    char line[360];
     snprintf(line, sizeof(line),
-        "{\"t\":%lu,\"x\":%.6f,\"y\":%.6f,\"h\":%.1f,\"v\":%.2f,\"mode\":\"%s\",\"bat\":%.2f,\"gps\":[%.6f,%.6f,%u],\"obs\":{\"front\":%u,\"left\":%u,\"right\":%u},\"basket\":%u,\"err\":%u}\r\n",
+        "{\"t\":%lu,\"x\":%.6f,\"y\":%.6f,\"h\":%.1f,\"v\":%.2f,\"mode\":\"%s\",\"bat\":%.2f,\"gps\":[%.6f,%.6f,%u],\"obs\":{\"front\":%u,\"left\":%u,\"right\":%u},\"basket\":%u,\"err\":%u},\"map\":[%u,%.0f,%.0f,%.0f]\r\n",
         (unsigned long)now, loc->longitude, loc->latitude, loc->heading, loc->speedKmh / 3.6f,
         Menu_GetModeName(), SensorADC_GetVoltage(ADC_CH_POWER1), gps->latitude, gps->longitude,
         loc->satellites, Lidar_GetMinDistance(0, 20), Lidar_GetMinDistance(90, 20),
-        Lidar_GetMinDistance(270, 20), g_basket, Estop_GetSource());
+        Lidar_GetMinDistance(270, 20), g_basket, Estop_GetSource(),
+        mapId, mmap->xCm, mmap->yCm, mmap->heading);
     UARTHost_Write(line);
     s_status.txTelemetry++;
 }

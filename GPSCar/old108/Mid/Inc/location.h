@@ -58,13 +58,19 @@
 #define LOC_CAL_GYRO_STD_MAX	3.0f	// 允许的陀螺角速度标准差(度/秒)
 #define LOC_CAL_ACC_STD_MAX		0.35f	// 允许的加速度标准差(m/s^2)
 
-/*---------------------- 陀螺/GPS航向互补参数 --------------------*/
+/*---------------------- 陀螺/磁罗盘/GPS航向互补参数 -------------*/
 /*
  * 陀螺积分短时平滑但会缓慢漂移, GPS航向绝对但抖动大且低速不可信。
  * GPS有效且车速超过下限时, 每秒把惯导航向朝GPS航向修正一部分。
+ * GPS失效或低速时改用HMC5883L磁航向校正; 大于60度的单次误差会被拒绝。
  */
 #define LOC_GPS_HDG_MIN_KMH		3.0f	// 低于该车速不用GPS航向(km/h)
 #define LOC_GPS_HDG_GAIN		0.5f	// 互补修正系数(1/秒), 越大跟随GPS越快
+
+/* HMC5883L水平安装且X轴朝车头时的磁北修正。安装方向不同需调整偏移角。 */
+#define LOC_MAG_YAW_OFFSET_DEG	0.0f
+#define LOC_MAG_HDG_GAIN		1.0f
+#define LOC_MAG_MAX_STEP_DEG	60.0f
 
 /*---------------------- 定位来源 ----------------------------*/
 typedef enum

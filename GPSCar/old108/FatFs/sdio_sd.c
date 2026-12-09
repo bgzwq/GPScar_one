@@ -264,6 +264,15 @@
 #define SDIO_STATIC_FLAGS               ((uint32_t)0x000005FF)
 #define SDIO_CMD0TIMEOUT                ((uint32_t)0x00010000)
 
+/* 【软件等待上限, 不是硬件 DTIMER】
+ * 原来 SD_WaitReadOperation / SD_WaitWriteOperation 里的软件循环用的是
+ * SD_DATATIMEOUT(0xFFFFFFFF)。一次 DMA 没完成就要空转 40 多亿次(几分钟),
+ * 表现为"插上 SD 卡就一直停在开机阶段"。1 次循环约 8 个周期 @168MHz:
+ *   0x100000 -> 约 50ms 就够了(一个 512B 块传输 + 卡内部延时通常 < 10ms)
+ *   0x80000  -> 约 25ms, 给命令响应(正常是几十 us, 硬件还有 CTIMEOUT) */
+#define SD_SW_WAIT_TIMEOUT              ((uint32_t)0x00100000)
+#define SD_CMD_WAIT_TIMEOUT             ((uint32_t)0x00080000)
+
 /** 
   * @brief  Mask for errors Card Status R1 (OCR Register) 
   */
@@ -576,7 +585,10 @@ SD_Error SD_Init(void)
   
 	NVIC_InitTypeDef NVIC_InitStructure;
 	
-	NVIC_PriorityGroupConfig (NVIC_PriorityGroup_2);
+	/* 【不要在这里改优先级分组】main() 已经设置 NVIC_PriorityGroup_4,
+	 * FreeRTOS 的 configMAX_SYSCALL_INTERRUPT_PRIORITY(5<<4) 也是按 4 位抢占配的。
+	 * 原来这里改成 Group_2, 会把所有已经配好的中断优先级重新解释一遍
+	 * (例如优先级 5 的有效抢占级从 5 变成 1), 属于隐藏的时序风险。 */
 	NVIC_InitStructure.NVIC_IRQChannel = SDIO_IRQn;
 	NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 5;
 	NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0;
@@ -1555,7 +1567,7 @@ SD_Error SD_WaitReadOperation(void)
   SD_Error errorstatus = SD_OK;
   uint32_t timeout;
 
-  timeout = SD_DATATIMEOUT;
+  timeout = SD_SW_WAIT_TIMEOUT;
   
   while ((DMAEndOfTransfer == 0x00) && (TransferEnd == 0) && (TransferError == SD_OK) && (timeout > 0))
   {
@@ -1564,7 +1576,7 @@ SD_Error SD_WaitReadOperation(void)
   
   DMAEndOfTransfer = 0x00;
 
-  timeout = SD_DATATIMEOUT;
+  timeout = SD_SW_WAIT_TIMEOUT;
   
   while(((SDIO->STA & SDIO_FLAG_RXACT)) && (timeout > 0))
   {
@@ -1848,7 +1860,7 @@ SD_Error SD_WaitWriteOperation(void)
   SD_Error errorstatus = SD_OK;
   uint32_t timeout;
 
-  timeout = SD_DATATIMEOUT;
+  timeout = SD_SW_WAIT_TIMEOUT;
   
   while ((DMAEndOfTransfer == 0x00) && (TransferEnd == 0) && (TransferError == SD_OK) && (timeout > 0))
   {
@@ -1857,7 +1869,7 @@ SD_Error SD_WaitWriteOperation(void)
   
   DMAEndOfTransfer = 0x00;
 
-  timeout = SD_DATATIMEOUT;
+  timeout = SD_SW_WAIT_TIMEOUT;
   
   while(((SDIO->STA & SDIO_FLAG_TXACT)) && (timeout > 0))
   {
@@ -2314,11 +2326,21 @@ static SD_Error CmdResp1Error(uint8_t cmd)
   SD_Error errorstatus = SD_OK;
   uint32_t status;
   uint32_t response_r1;
+  uint32_t timeout;
 
   status = SDIO->STA;
 
+  /* 【原来这里是死等】只要卡既不回 CMDREND 也不报 CTIMEOUT(例如 SDIO 时钟
+   * 被关掉、卡在初始化中途被拔掉、总线上有干扰), 整机就永久停在这条 while。
+   * 硬件一般会在 64 个卡时钟内给出 CTIMEOUT, 这里再加一道软件上限兜底。 */
+  timeout = SD_CMD_WAIT_TIMEOUT;
   while (!(status & (SDIO_FLAG_CCRCFAIL | SDIO_FLAG_CMDREND | SDIO_FLAG_CTIMEOUT)))
   {
+    if (timeout-- == 0)
+    {
+      SDIO_ClearFlag(SDIO_STATIC_FLAGS);
+      return(SD_CMD_RSP_TIMEOUT);
+    }
     status = SDIO->STA;
   }
 

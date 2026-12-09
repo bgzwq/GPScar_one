@@ -251,7 +251,11 @@ typedef struct
 /** 
   * @brief  SDIO Data Transfer Frequency (25MHz max) 
   */
-#define SDIO_TRANSFER_CLK_DIV            ((uint8_t)0x0) 
+/* SDIO_CK = 48MHz / (DIV + 2): 0x0 -> 24MHz, 0x2 -> 12MHz。
+ * 如果 SD 卡读不出来, 先把这里改大一点(0x2/0x4)再试: 自定义板上 SD 座到 MCU
+ * 的走线较长、卡质量参差时, 24MHz 容易出现 CRC / 数据超时错误。
+ * 12MHz 对本工程(日志每秒几百字节、BMP 136KB 保存一次)完全够用。 */
+#define SDIO_TRANSFER_CLK_DIV            ((uint8_t)0x2) 
 
 #define SD_SDIO_DMA                   DMA2
 #define SD_SDIO_DMA_CLK               RCC_AHB1Periph_DMA2

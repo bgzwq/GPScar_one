@@ -18,6 +18,8 @@ typedef enum
 /* 目标速度(脉冲/20ms)直接按比例映射为电机PWM千分比: PWM = 目标 × CAR_OPENLOOP_SCALE
  * 60档 ≈ 960‰, 嫌整体偏快/偏慢只调这一个数即可 */
 #define CAR_OPENLOOP_SCALE	16
+#define CAR_RAMP_STEP		3	/* 输出斜波: 每20ms最多变化3个速度单位, 0→满速约0.4s, 启停/捡档平顺 */
+#define CAR_PROX_SPEED	19	/* 近障限速: 雷达前方<30cm或前超声波<10cm时, 前进输出封顶(约30%占空比), 倒车不限 */
 
 /*---------------------- PID参数(已整体注释) --------------------*/
 /* 蓝牙遥控时PID闭环导致轮胎顿挫明显, 底盘改为开环PWM直驱.
@@ -69,6 +71,9 @@ uint8_t Car_IsRunning(void);							// 是否处于闭环运行状态
 #define CAR_SRC_AVOID	2	// 雷达避障(MissionTask)
 #define CAR_SRC_VISION	3	// K230 视觉
 #define CAR_SRC_TEST	4	// KEY4 电机自检
+#define CAR_SRC_SPECIAL	5	/* special task route replay */
+#define CAR_SRC_AUTO_RETURN	6	/* pushed-car return to anchor */
+#define CAR_SRC_ARM		7	/* arm/K230 align nudge */
 
 void 	Car_PostDir(uint8_t src, CarDir_TypeDef dir, int16_t speed);		// 整车按方向走
 void 	Car_PostTurn(uint8_t src, CarDir_TypeDef dir, int16_t speed);	// 行进中差速转弯(等价 Car_Turn)
@@ -80,5 +85,7 @@ void 	Car_PostPwmAll(uint8_t src, int16_t pwm);						// 四轮同PWM(自检阶段1用)
 void 	Car_PostBrake(uint8_t src);										// 四轮制动
 void 	Car_ControlTask(void);											// 【只在 ControlTask 每20ms调一次】
 void 	Car_TestLock(uint8_t on);										// 1=自检独占底盘(其它源命令被丢弃)
+void 	Car_SuperBrake(uint8_t on);									// 超级制动: 持续四轮制动, 忽略一切运动命令(仅手动进出)
+uint8_t Car_SuperBrakeActive(void);									// 超级制动是否激活
 uint8_t Car_GetActiveSrc(void);											// 最近一次生效的命令源(诊断用)
 #endif //__CAR_H

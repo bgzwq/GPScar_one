@@ -37,11 +37,12 @@ void    MapView_NotifyCleared(void);		// 轨迹被清空后调用(强制重绘)
 void    MapView_Refresh(uint8_t visible);	// 每300ms调用: 页面可见且数据有变化时才重绘
 
 /*
- * 把当前地图渲染成1bpp位图并写成 24位BMP 到SD卡(0:/CARLOG/MAP.BMP),
+ * 把当前地图渲染成1bpp位图并写成 24位BMP 到SD卡(当前 TASK_n/CARLOG/MAP.BMP),
  * 同时把CSV刷盘。返回 1=成功。
  * 说明: 写入约136KB, 期间界面会停顿一两百毫秒(用户按键触发, 可接受)。
  */
 uint8_t MapView_SaveToSd(void);
+uint8_t MapView_SaveToSdAs(const char *path);
 
 float   MapView_GetGridM(void);				// 当前网格间距(m), 供页脚显示
 float   MapView_GetZoom(void);				// 当前缩放倍数

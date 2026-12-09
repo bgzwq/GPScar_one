@@ -5,15 +5,16 @@
 
 /*---------------------- 车身按键配置宏 ------------------------*/
 /*
- * 4个按键, 另一端接地, 按下为低电平, 上拉输入:
- *   KEY1=PE2  KEY2=PE3  KEY3=PG5  KEY4=PG7
+ * 5个按键, 另一端接地, 按下为低电平, 上拉输入:
+ *   KEY1=PE2  KEY2=PE3  KEY3=PG5  KEY4=PG7  KEY5=PA8
  * (原KEY5=PG8 与电机M3方向脚冲突, 已移除, PG8归电机使用)
  */
 #define CAR_KEY1	1
 #define CAR_KEY2	2
 #define CAR_KEY3	3
 #define CAR_KEY4	4
-#define CAR_KEY_NUM	4
+#define CAR_KEY5	5
+#define CAR_KEY_NUM	5
 
 /*---------------------- 按键事件 ----------------------------*/
 /*

@@ -20,10 +20,12 @@
 
 /*---------------- 硬件I2C底层 ----------------*/
 
-#define MPU_I2C_TIMEOUT		100000	// 事件等待超时计数
-#define AX_errot (-0.37)
-#define AY_errot (0.15)
-#define AZ_errot (1.05)
+/* 【超时次数从 100000 缩到 3000】原来一次失败的 I2C 事件等待要空转 10 万次
+ * (约 10~20ms), 而 NavTask 每 50ms 就要读一次 MPU6050(14 字节突发)。
+ * 传感器不在线 / 总线被拉死时, 光超时就把 5 号优先级的 NavTask 撑满,
+ * 低优先级的 UI 和 LED 心跳会被饿死 -> 屏幕定格、按键无反应。
+ * 400kHz 下一个字节只需 22.5us, 一次事件给 3000 次循环(约 0.5~1ms)足够。 */
+#define MPU_I2C_TIMEOUT		3000	// 事件等待超时计数
 
 /* 等待I2C事件, 返回0成功, 1超时 */
 static uint8_t MPU_WaitEvent(uint32_t event)
@@ -161,7 +163,7 @@ uint8_t MPU6050_Init(void)
 
 	err  = MPU_WriteReg(MPU_REG_PWR_MGMT_1,    0x80);	// 复位
 	Delay_us(100000);									// 等待复位完成
-	err |= MPU_WriteReg(MPU_REG_PWR_MGMT_1,    0x00);	// 唤醒, 内部8MHz时钟
+	err |= MPU_WriteReg(MPU_REG_PWR_MGMT_1,    0x01);	// 唤醒, 使用X轴陀螺PLL时钟
 	err |= MPU_WriteReg(MPU_REG_SMPLRT_DIV,    0x07);	// 采样率 = 1kHz/(1+7) = 125Hz
 	err |= MPU_WriteReg(MPU_REG_CONFIG,        0x06);	// DLPF 5Hz, 滤除车身振动
 	err |= MPU_WriteReg(MPU_REG_GYRO_CONFIG,   0x00);	// 陀螺仪 ±250dps

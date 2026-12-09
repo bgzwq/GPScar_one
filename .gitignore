@@ -21,6 +21,12 @@ Listings/
 
 # Keil IDE 用户界面状态
 *.uvguix.*
+*.uvoptx
+
+# 编译检查与调试日志
+build_check/
+*.log
+*.log.lock
 
 # CMSIS 软件包文件（设备支持库和模板）
 **/.cmsis/

@@ -5,10 +5,14 @@
    *************************************************************************************************
    *  @description
 	*
-	*  K230 -> 主控 帧格式(8字节, 无校验, 见K230.h结构体注释):
+	*  K230 -> 主控视觉帧格式(8字节, 无校验, 见K230.h结构体注释):
 	*    0x55 | LR | X高字节 | X低字节 | UD | Y高字节 | Y低字节 | flag
 	*    LR=1目标在左侧 0=右侧   UD=1上侧 0=下侧
 	*    X/Y=目标与屏幕中心的距离(像素)   flag=1要夹取 0=继续前行
+	*
+	*  K230 -> 主控遥控帧格式(固定5字节):
+	*    0xA5 | X | Y | KEY | 0x5A
+	*    普通手动模式与特殊任务1均接收该帧, 共用lanyacon.c的摇杆控制。
 	*
 	*  主控 -> K230 帧格式(变长, 带校验):
 	*    0xAA | CMD | LEN | payload[LEN] | CHK
@@ -16,18 +20,16 @@
 	*
 	*  实现说明:
 	*    1. USART1接收中断把字节存入环形缓冲区 K230_arr
-	*    2. 主循环调用 K230_Process() 组帧 -> K230_sovle() 解析为控制量
-	*       -> VISION模式下驱动小车
-	*    3. 500ms收不到新帧自动停车(掉线保护)
+	*    2. K230_Process()分别识别视觉帧与遥控帧; 视觉帧由K230_sovle()解析,
+	*       遥控帧交给LanyaCon_Feed(), 两条链路共用同一套手动控制与特殊任务逻辑
+	*    3. 视觉帧与遥控帧各有500ms掉线停车保护
 	*    4. flag=1(要夹取)时先停车, 回 ACK 给K230, 等机械臂动作完成
 	*       (没有机械臂时由 K230_GrabTask() 超时自动收尾, 流程不会卡死)
 	*    5. 1s向K230发一次心跳, K230可据此判断主控是否在线
 	*
 	*  【与其它模块的分工】
-	*    原来K230是在 MODE_MANUAL 下直接驱动电机的, 而蓝牙摇杆(lanyacon.c)和
-	*    语音(asrpro)在手动模式下也会写电机速度 —— 两套控制互相覆盖轮速。
-	*    现在K230只在独立的 MODE_VISION 下驱动底盘(见menu.h/WorkMode_TypeDef),
-	*    手动模式只受摇杆/语音控制, 从根上消除抢控制权的问题。
+	*    视觉帧只在独立的MODE_VISION下驱动底盘; 遥控帧只在MODE_MANUAL和
+	*    特殊任务1中生效, 避免视觉与手动控制互相覆盖轮速。
 	*
 	*************************************************************************************************
 ***/
@@ -38,6 +40,8 @@
 #include "menu.h"
 #include "timer.h"
 #include "buzzer.h"
+#include "lanyacon.h"
+#include <string.h>
 
 /*---------------------- 协议与控制参数 ------------------------*/
 #define K230_FRAME_HEAD		0x55	// 帧头
@@ -85,6 +89,20 @@ static uint8_t  s_wasControlling = 0;	// 上一拍是否真的在驱动底盘
 static uint32_t s_grabMs = 0;			// 夹取挂起开始时刻
 static uint32_t s_lastHeartMs = 0;		// 上次心跳时刻
 static K230_Status_TypeDef s_st;		// 链路统计
+static uint8_t s_rxTrace[K230_TRACE_SIZE];
+static uint8_t s_txTrace[K230_TRACE_SIZE];
+static uint8_t s_rxTracePos;
+static uint8_t s_txTracePos;
+
+static void K230_TraceByte(uint8_t tx, uint8_t byte)
+{
+    uint8_t *buffer = tx ? s_txTrace : s_rxTrace;
+    uint8_t *position = tx ? &s_txTracePos : &s_rxTracePos;
+    buffer[*position] = byte;
+    *position = (uint8_t)((*position + 1) % K230_TRACE_SIZE);
+    if (tx) s_st.txBytes++;
+    else s_st.rxBytes++;
+}
 
 /*************************************************************************************************
 *	函 数 名:	USART1_IRQHandler
@@ -98,6 +116,7 @@ void USART1_IRQHandler(void)
 	{
 		uint8_t b    = (uint8_t)USART_ReceiveData(USART1);	// 读DR自动清RXNE
 		uint8_t next = (uint8_t)((s_rxWr + 1) % sizeof(K230_arr));
+        K230_TraceByte(0, b);
 
 		if (next != s_rxRd)			// 缓冲满则丢弃
 		{
@@ -120,6 +139,8 @@ void USART1_IRQHandler(void)
 void K230_Init(void)
 {
 	NVIC_InitTypeDef NVIC_InitStructure;
+    memset(&s_st, 0, sizeof(s_st));
+    s_rxTracePos = s_txTracePos = 0;
 
 	Usart_Config();	// USART1 初始化(main中已调用, 重复调用无害)
 
@@ -175,8 +196,17 @@ void K230_SendCmd(uint8_t cmd, const uint8_t *payload, uint8_t len)
 
 	for (i = 0; i < (uint8_t)(4 + len); i++)
 	{
+		K230_TraceByte(1, buf[i]);
 		USART_SendData(USART1, buf[i]);
-		while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET);
+		{
+			/* 超时保护: 原来是无上限死等, USART1 异常时调用者会永久停住 */
+			uint32_t guard = 100000u;
+
+			while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET)
+			{
+				if (--guard == 0) break;
+			}
+		}
 	}
 
 	s_st.txFrames++;
@@ -264,13 +294,14 @@ static void K230_ControlCar(const K230_con *k230_c)
 		return;					// 非视觉模式不接管底盘
 	}
 
-	{
+	{	/* 底盘统一走 Car_PostWheels: 由 ControlTask 唯一输出, 不再直接写电机 */
 		int16_t w[4];
+
 		w[0] = (int16_t)k230_c->speed1 * K230_CAR_SPEED / 100;
 		w[1] = (int16_t)k230_c->speed2 * K230_CAR_SPEED / 100;
 		w[2] = (int16_t)k230_c->speed3 * K230_CAR_SPEED / 100;
 		w[3] = (int16_t)k230_c->speed4 * K230_CAR_SPEED / 100;
-		Car_PostWheels(CAR_SRC_VISION, w);	/* 只投递, 真正写电机在 ControlTask */
+		Car_PostWheels(CAR_SRC_VISION, w);
 	}
 
 	s_wasControlling = 1;
@@ -350,6 +381,20 @@ void K230_Process(void)
 	{
 		b = K230_arr[s_rxRd];
 		s_rxRd = (uint8_t)((s_rxRd + 1) % sizeof(K230_arr));
+
+		if (LanyaCon_Feed(b))
+		{
+			LanyaCon_DataTypeDef *remote = LanyaCon_GetData();
+			if (remote->frames != s_st.rxRemoteFrames)
+			{
+				s_lastFrameMs = now;
+				s_st.lastFrameMs = now;
+				s_st.online = 1;
+			}
+			s_st.rxRemoteFrames = remote->frames;
+			s_st.rxRemoteErrors = remote->errors;
+			continue;
+		}
 
 		switch (state)
 		{
@@ -432,6 +477,22 @@ void K230_Process(void)
 *	函数功能:	链路状态查询(供菜单显示)
 *
 *************************************************************************************************/
+uint8_t K230_CopyTrace(uint8_t tx, uint8_t *out, uint8_t capacity)
+{
+    const uint8_t *buffer = tx ? s_txTrace : s_rxTrace;
+    uint32_t total = tx ? s_st.txBytes : s_st.rxBytes;
+    uint8_t position = tx ? s_txTracePos : s_rxTracePos;
+    uint8_t available = total >= K230_TRACE_SIZE ? K230_TRACE_SIZE : (uint8_t)total;
+    uint8_t count = capacity < available ? capacity : available;
+    uint8_t start;
+    uint8_t i;
+
+    if (!out || !capacity) return 0;
+    start = (uint8_t)((position + K230_TRACE_SIZE - count) % K230_TRACE_SIZE);
+    for (i = 0; i < count; i++) out[i] = buffer[(start + i) % K230_TRACE_SIZE];
+    return count;
+}
+
 uint8_t K230_IsOnline(void)
 {
 	if (s_st.lastFrameMs == 0) return 0;

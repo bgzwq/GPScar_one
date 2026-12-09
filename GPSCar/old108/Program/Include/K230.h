@@ -16,6 +16,10 @@
  *     X/Y  = 目标与画面中心的距离(像素)
  *     flag = 1请求夹取     0继续前行
  *
+ * 方向1b: K230 -> 主控遥控  固定5字节
+ *   0xA5 | X | Y | KEY | 0x5A
+ *   普通手动模式和特殊任务1均响应, X/Y为0~255摇杆值
+ *
  * 方向2: 主控 -> K230  变长, 带校验
  *   0xAA | CMD | LEN | payload[LEN] | CHK
  *     CHK = 从0xAA开始到payload最后一字节逐字节异或
@@ -46,6 +50,7 @@ typedef struct K230_con
 /*---------------------- 主控 -> K230 指令 ------------------------*/
 #define K230_TX_HEAD		0xAA	// 下行帧头
 #define K230_TX_MAX_PAYLOAD	8		// 单帧最大负载
+#define K230_TRACE_SIZE       64      // 原始收发监视环形缓冲
 
 #define K230_CMD_TRACK_START	0x01	// 开始视觉追踪(进入VISION模式时下发)
 #define K230_CMD_TRACK_STOP		0x02	// 停止追踪(离开VISION模式时下发)
@@ -58,8 +63,12 @@ typedef struct K230_con
 /*---------------------- 链路状态(供菜单/串口显示) ----------------*/
 typedef struct
 {
+    uint32_t rxBytes;       // USART1实际收到的字节数(包括无效数据)
+    uint32_t txBytes;       // K230协议帧已发送字节数(不含printf调试文本)
 	uint32_t rxFrames;		// 收到的完整帧数
 	uint32_t rxBadFrames;	// 疑似错帧数(flag字段不是0/1)
+    uint32_t rxRemoteFrames; // A5 X Y KEY 5A 遥控有效帧数
+    uint32_t rxRemoteErrors; // 遥控帧尾错误数
 	uint32_t txFrames;		// 已下发的指令帧数
 	uint32_t overflow;		// 接收环形缓冲满而丢弃的字节数
 	uint32_t lastFrameMs;	// 最后一帧的时间戳
@@ -96,6 +105,8 @@ void K230_GrabTask(void);
 uint8_t  K230_IsOnline(void);				// K230当前是否在线
 const char *K230_GetStateName(void);		// 链路状态名 "ON  "/"OFF "/"WAIT"
 K230_Status_TypeDef *K230_GetStatus(void);	// 链路统计
+/* 按时间顺序复制最近原始字节; tx=0读RX, tx=1读TX, 返回复制数量 */
+uint8_t K230_CopyTrace(uint8_t tx, uint8_t *out, uint8_t capacity);
 
 //测试缓冲区(定义在K230.c, 头文件只声明)
 extern uint8_t K230_test[400];

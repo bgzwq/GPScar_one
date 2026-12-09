@@ -10,17 +10,20 @@
 	*  1. 组合 motor.c 与 encoder.c, 4轮开环PWM直驱 (速度PID闭环已注释, 需要时取消注释恢复)
 	*  2. Car_PID_Update() 已注释, 原需固定每 20ms 调用一次
 	*  3. 目标/反馈速度单位: 编码器脉冲数 / 20ms (开环时按 CAR_OPENLOOP_SCALE 直接映射PWM)
-	*  4. 车轮布局: M1=左前 M2=右前 M3=左后 M4=右后
+	*  4. Wheel layout: M1=LF M2=LR M3=RF M4=RR
 	*
 	************************************************************************************************
 ***/
 
 #include "car.h"
+#include "lidar.h"
 #include "motor.h"
 #include "encoder.h"
 #include "estop.h"
 #include "FreeRTOS.h"
 #include "task.h"
+
+extern float g_distFixed;	/* 前超声波距离(cm), 0=无效; 定义在 menu.c/main.c 一侧 */
 
 typedef struct
 {
@@ -29,6 +32,7 @@ typedef struct
 	float lastErr;
 	int16_t target;		// 目标速度
 	int16_t speed;		// 反馈速度
+	int16_t out;		// slew-rate limited output actually applied to PWM
 	uint8_t motorId;
 	uint8_t encoderId;
 } Wheel_TypeDef;
@@ -60,6 +64,7 @@ typedef struct
 static volatile CarPost_TypeDef s_post;	// 生产者: 任意任务(临界区内写)
 static uint8_t s_applied;				// 已经执行到的序号
 static uint8_t s_testLock;				// 1=自检独占底盘
+static uint8_t s_superBrake;				// 1=超级制动: 持续制动并丢弃一切投递命令
 static uint8_t s_activeSrc;				// 最近一次真正生效的命令源
 
 /*************************************************************************************************
@@ -106,8 +111,7 @@ void Car_SetWheelSpeed(uint8_t id, int16_t target)
 	if (id >= MOTOR_NUM) return;
 	s_wheel[id].target = target;
 	s_running = 1;
-
-	Motor_SetSpeed(id, (int16_t)(target * CAR_OPENLOOP_SCALE));	// 开环直驱, 不再经过PID
+	// 开环直驱, 不再经过PID
 }
 
 /*************************************************************************************************
@@ -215,7 +219,6 @@ void Car_Stop(void)
 		*/
 	}
 	s_running = 0;
-	Motor_StopAll();
 	/* 停车同时作废"还没执行"的命令: 否则 ControlTask 下一拍又会把车开起来 */
 	s_applied = s_post.seq;
 }
@@ -322,6 +325,7 @@ uint8_t Car_IsRunning(void)
 static void Car_Push(uint8_t kind, uint8_t src, uint8_t id, uint8_t dir,
 					 int16_t v0, int16_t v1, int16_t v2, int16_t v3)
 {
+	if (s_superBrake) return;							// 超级制动期间一切运动命令作废
 	if (s_testLock && src != CAR_SRC_TEST) return;	// 自检期间别的源不许抢底盘
 
 	taskENTER_CRITICAL();
@@ -403,6 +407,19 @@ void Car_TestLock(uint8_t on)
 	s_testLock = on ? 1 : 0;
 }
 
+void Car_SuperBrake(uint8_t on)
+{
+	on = on ? 1 : 0;
+	if (on == s_superBrake) return;
+	s_superBrake = on;
+	if (on) Car_Stop();		/* 进入立即制动一次 */
+}
+
+uint8_t Car_SuperBrakeActive(void)
+{
+	return s_superBrake;
+}
+
 uint8_t Car_GetActiveSrc(void)
 {
 	return s_activeSrc;
@@ -424,6 +441,7 @@ void Car_ControlTask(void)
 {
 	uint8_t        i;
 	uint8_t        seq;
+	int16_t        fwdCap;
 	CarPost_TypeDef p;
 
 	/* 1) 编码器反馈(原 Car_SpeedUpdate 的内容, 现在只有这一处读编码器) */
@@ -433,10 +451,47 @@ void Car_ControlTask(void)
 	}
 
 	/* 2) 急停激活: 不接受新命令, 并把挂起的命令作废 */
+	if (s_superBrake)
+	{
+		for (i = 0; i < MOTOR_NUM; i++) { s_wheel[i].target = 0; s_wheel[i].out = 0; }
+		s_running = 0;
+		Motor_StopAll();				/* 每20ms持续制动 */
+		s_applied = s_post.seq;
+		return;
+	}
+
 	if (Estop_IsActive())
 	{
 		s_applied = s_post.seq;
 		return;
+	}
+
+	/* proximity governor: lidar front <30cm or front ultrasonic <10cm caps the
+	 * output at CAR_PROX_SPEED, but only while ALL wheels drive forward; spins,
+	 * turns and reversing are exempt (one capped side would skew a spin) */
+	fwdCap = 0;
+	{
+		uint16_t frontMm = Lidar_GetMinDistance(0, 45);
+		uint8_t allFwd = 1;
+		uint8_t k;
+		for (k = 0; k < MOTOR_NUM; k++)
+			if (s_wheel[k].out <= 0) allFwd = 0;
+		if (allFwd &&
+			((frontMm && frontMm < 300) || (g_distFixed > 0.0f && g_distFixed < 10.0f)))
+			fwdCap = CAR_PROX_SPEED;
+	}
+
+	/* output slew-rate limit: out approaches target by CAR_RAMP_STEP per 20ms
+	 * and the PWM is re-applied every cycle, so start/stop/gear-shift stay smooth */
+	for (i = 0; i < MOTOR_NUM; i++)
+	{
+		int16_t out = s_wheel[i].out;
+		int16_t tgt = s_wheel[i].target;
+		if (out < tgt)      out = (int16_t)((tgt - out > CAR_RAMP_STEP) ? out + CAR_RAMP_STEP : tgt);
+		else if (out > tgt) out = (int16_t)((out - tgt > CAR_RAMP_STEP) ? out - CAR_RAMP_STEP : tgt);
+		s_wheel[i].out = out;
+		if (fwdCap && out > fwdCap) out = fwdCap;
+		Motor_SetSpeed(i, (int16_t)(out * CAR_OPENLOOP_SCALE));
 	}
 
 	/* 3) 取一条新命令 */
@@ -486,7 +541,6 @@ void Car_ControlTask(void)
 		case 6:		/* 单轮原始PWM(电机自检用, 不经过 CAR_OPENLOOP_SCALE) */
 			if (p.id < MOTOR_NUM)
 			{
-				Motor_SetSpeed(p.id, p.v[0]);
 				s_wheel[p.id].target = (int16_t)(p.v[0] / CAR_OPENLOOP_SCALE);
 				s_running = 1;
 			}
@@ -496,7 +550,6 @@ void Car_ControlTask(void)
 					 * 否则循环投递4次会被邮箱合并成"只有最后一个轮子" */
 			for (i = 0; i < MOTOR_NUM; i++)
 			{
-				Motor_SetSpeed(i, p.v[0]);
 				s_wheel[i].target = (int16_t)(p.v[0] / CAR_OPENLOOP_SCALE);
 			}
 			s_running = (p.v[0] != 0) ? 1 : 0;
@@ -505,7 +558,6 @@ void Car_ControlTask(void)
 		case 7:		/* 四轮制动 */
 			for (i = 0; i < MOTOR_NUM; i++) s_wheel[i].target = 0;
 			s_running = 0;
-			Motor_StopAll();
 			break;
 
 		default:

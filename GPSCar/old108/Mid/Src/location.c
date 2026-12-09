@@ -1,7 +1,7 @@
 /***
 	*************************************************************************************************
 	*	@file  	location.c
-	*	@brief  融合定位: GPS + MPU6050惯导推算(Dead Reckoning)
+	*	@brief  融合定位: GPS + MPU6050 + HMC5883L
    *************************************************************************************************
    *  @description
 	*
@@ -16,6 +16,7 @@
 	*    2. 位置用 E7 定点(×1e7度)保存, 不受 float 在113°E只有约0.8m分辨率的限制
 	*    3. GPS有效且车速足够时, 用GPS航向对陀螺积分航向做互补修正,
 	*       兼顾"陀螺短时平滑"和"GPS长期无漂移"
+	*    4. GPS失效或低速时, 用HMC5883L磁航向抑制陀螺漂移, 并拒绝大角度跳变
 	*
 	*  注意: 纯MPU6050惯导只能短时间(几秒~十几秒)维持精度, 加速度积分漂移快,
 	*        长时间GPS失效时不要依赖位置绝对值。
@@ -24,6 +25,7 @@
 ***/
 
 #include "location.h"
+#include "hmc5883l.h"
 #include "menu.h"		/* 用 g_mpu 作为"最近一帧 MPU 数据"的发布缓冲(见 Location_Update) */
 #include <math.h>
 #include <stdio.h>
@@ -51,6 +53,20 @@ static uint8_t  s_calibrated = 0;		// 1=已完成过一次有效静止校准
 static uint32_t s_lastMs    = 0;		// 上次推算时间戳
 static uint8_t  s_firstRun  = 1;
 
+/*---------------------- I2C 传感器失败退避 ----------------------------*/
+/* 为什么需要: MPU6050/HMC5883L 都在 5 号优先级的 NavTask 里每 50ms 读一次。
+ * 传感器不在线或总线被拉死时, 每次读都要走满 I2C 超时。单个超时已经缩到
+ * 0.5~1ms, 但两个传感器叠加仍可能把单次执行撑到几十 ms; 一旦超过 50ms 周期,
+ * NavTask 就会变成连续执行, 把低优先级的 UI / LED 心跳饿死。
+ * 连续各失败 5 次后暂停 2 秒再试, 坏传感器就几乎不占 CPU 了。 */
+#define LOC_SENSOR_FAIL_MAX		5
+#define LOC_SENSOR_RETRY_MS		2000u
+
+static uint8_t  s_mpuFail;
+static uint8_t  s_hmcFail;
+static uint8_t  s_sensorPaused;
+static uint32_t s_sensorPauseMs;
+
 /*---------------------- 内部函数 ----------------------------*/
 
 /* 取车头方向的加速度分量(轴向见location.h配置) */
@@ -68,11 +84,24 @@ static float Loc_AccForward(const MPU6050_DataTypeDef *mpu)
 /* 角度归一化到 [0, 360) */
 static float Loc_Norm360(float deg)
 {
-	while (deg >= 360.0f) deg -= 360.0f;
-	while (deg <   0.0f)  deg += 360.0f;
+	uint8_t n;
+
+	/* 【防死循环】while (deg >= 360) deg -= 360; 对 +inf 永远不结束, 对 1e9
+	 * 也要循环 280 万次。本函数在 NavTask 里每 50ms 被调用一次, 一旦卡住,
+	 * 界面/按键/LED 心跳全部停摆。所以: 非有限值直接归 0, 循环设上限,
+	 * 超限后改用 fmodf 一次算完。 */
+	if (!(deg >= -1.0e9f) || !(deg <= 1.0e9f)) return 0.0f;	/* NaN 或溢出 */
+
+	n = 0;
+	while ((deg >= 360.0f) && (++n < 64)) deg -= 360.0f;
+	if (deg >= 360.0f) deg = fmodf(deg, 360.0f);
+
+	n = 0;
+	while ((deg < 0.0f) && (++n < 64)) deg += 360.0f;
+	if (deg < 0.0f) deg = fmodf(deg, 360.0f) + 360.0f;
+
 	return deg;
 }
-
 /* 角度差归一化到 (-180, 180] */
 static float Loc_Norm180(float deg)
 {
@@ -229,7 +258,9 @@ void Location_Update(uint32_t now)
 	GPS_DataTypeDef *gps;
 	MPU6050_DataTypeDef mpu;
 	float dt;
+	float magHeading = 0.0f;
 	uint8_t mpuOK;
+	uint8_t magOK;
 
 	/* 1. 解析新到的NMEA语句(队列方式, 一次突发不会丢语句) */
 	GPS_Process();
@@ -257,8 +288,33 @@ void Location_Update(uint32_t now)
 		if (s_speedMs > 0.5f) s_heading = gps->course;	// GPS航向运动时才可信
 	}
 
-	/* 3. 惯导推算 */
-	mpuOK = (MPU6050_ReadData(&mpu) == 0) ? 1 : 0;
+	/* 3. 惯导与磁航向。两条I2C总线都只由NavTask读取。 */
+	if (s_sensorPaused && (uint32_t)(now - s_sensorPauseMs) < LOC_SENSOR_RETRY_MS)
+	{
+		mpuOK = 0;
+		magOK = 0;
+	}
+	else
+	{
+		s_sensorPaused = 0;
+
+		mpuOK = (MPU6050_ReadData(&mpu) == 0) ? 1 : 0;
+		if (mpuOK) s_mpuFail = 0;
+		else if (s_mpuFail < 200) s_mpuFail++;
+
+		magOK = (HMC5883L_Read() == 0) ? 1 : 0;
+		if (magOK) s_hmcFail = 0;
+		else if (s_hmcFail < 200) s_hmcFail++;
+
+		/* 两个都连续失败 -> 暂停 2 秒, 避免每 50ms 白烧 CPU */
+		if (s_mpuFail >= LOC_SENSOR_FAIL_MAX && s_hmcFail >= LOC_SENSOR_FAIL_MAX)
+		{
+			s_sensorPaused  = 1;
+			s_sensorPauseMs = now;
+			printf("[LOC] MPU6050+HMC5883L off-line, pause 2s\r\n");
+		}
+	}
+	if (magOK) magHeading = Loc_Norm360(HMC5883L_GetData()->heading + LOC_MAG_YAW_OFFSET_DEG);
 	/* 【单读者】全工程只有 NavTask(Location_Update) 读 MPU6050(I2C1)。
 	 * UiTask 原来也每 200ms 读一次, 两个任务交替操作同一组 I2C 寄存器会出现
 	 * NACK / 半新半旧的数据。这里把读到的值发布到 g_mpu 供菜单显示。 */
@@ -268,6 +324,9 @@ void Location_Update(uint32_t now)
 	{
 		s_firstRun = 0;
 		s_lastMs   = now;
+		if (magOK && (!Location_IsGpsLive() || s_loc.speedKmh <= LOC_GPS_HDG_MIN_KMH))
+			s_heading = magHeading;
+		s_loc.heading = s_heading;
 		return;
 	}
 
@@ -280,7 +339,13 @@ void Location_Update(uint32_t now)
 
 	/* GPS有效且车速够 -> 用GPS航向对陀螺积分航向做互补修正:
 	 * 陀螺短时平滑但会漂, GPS绝对但抖; 每秒只修正一部分, 长期不漂且不跳变 */
-	if (Location_IsGpsLive() && s_loc.speedKmh > LOC_GPS_HDG_MIN_KMH)
+	if (magOK && (!Location_IsGpsLive() || s_loc.speedKmh <= LOC_GPS_HDG_MIN_KMH))
+	{
+		float err = Loc_Norm180(magHeading - s_heading);
+		if (err > LOC_MAG_MAX_STEP_DEG || err < -LOC_MAG_MAX_STEP_DEG) err = 0.0f;
+		s_heading = Loc_Norm360(s_heading + err * LOC_MAG_HDG_GAIN * dt);
+	}
+	else if (Location_IsGpsLive() && s_loc.speedKmh > LOC_GPS_HDG_MIN_KMH)
 	{
 		float err = Loc_Norm180(s_loc.course - s_heading);
 

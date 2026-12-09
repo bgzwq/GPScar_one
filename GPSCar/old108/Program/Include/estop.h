@@ -11,6 +11,7 @@
 void Estop_Init(void);
 void Estop_Task(uint32_t now);
 void Estop_Request(uint8_t source);
+void Estop_ForceClear(void);			/* K230后退脱困: 强清锁存+短时抑制GPIO触发 */
 uint8_t Estop_Reset(uint8_t source);
 uint8_t Estop_IsActive(void);
 uint8_t Estop_GetSource(void);

@@ -24,7 +24,7 @@
 #include "lcd_spi_154.h"
 #include "navlog.h"
 #include "location.h"
-#include "map_collent.h"
+#include "map_store.h"
 
 /*---------------------- 位图缓冲 ----------------------------*/
 #define MAP_BMP_ROWBYTES	(((MAP_AREA_W) + 7) / 8)
@@ -51,7 +51,7 @@ static float   s_gridM = 10.0f;			// 当前网格间距(m)
 static uint8_t  s_wasVisible = 0;		// 上一拍地图页是否可见
 static uint8_t  s_forceRedraw = 1;		// 强制重绘标志
 static uint32_t s_drawnCount = 0xFFFFFFFF;
-static uint16_t s_drawnNodes = 0xFFFF;
+static uint16_t s_drawnMaps = 0xFFFF;
 static int32_t  s_drawnLatE7 = 0;
 static int32_t  s_drawnLonE7 = 0;
 
@@ -121,7 +121,7 @@ static void MapView_RecalcFit(void)
 		s_orgLatE7 = pts[0].latE7;
 		s_orgLonE7 = pts[0].lonE7;
 	}
-	else if (MapCollent_GetCount() == 0)
+	else if (MiniMapStore_GetCount() == 0)
 	{
 		Location_DataTypeDef *loc = Location_GetData();
 		s_orgLatE7 = loc->latE7;
@@ -150,11 +150,11 @@ static void MapView_RecalcFit(void)
 		lastE = e;
 	}
 
-	for (i = 0; i < MapCollent_GetCount(); i++)
+	for (i = 0; i < MiniMapStore_GetCount(); i++)
 	{
-		minimap *node = MapCollent_GetByIndex(i);
-		n = node->y / 100.0f;
-		e = node->x / 100.0f;
+		MiniMapTile_TypeDef *map = MiniMapStore_GetByIndex(i);
+		n = map->info.sign[1] * (MINIMAP_H * MINIMAP_CELL_CM / 100.0f);
+		e = map->info.sign[0] * (MINIMAP_W * MINIMAP_CELL_CM / 100.0f);
 		if (cnt == 0 && i == 0) { nMin = nMax = n; eMin = eMax = e; }
 		else
 		{
@@ -185,7 +185,7 @@ static void MapView_RecalcFit(void)
 	s_scale = s_baseScale * s_zoom;
 
 	/* 放大查看时以当前位置为中心, 否则以整条轨迹的包围盒中心为中心 */
-	if (s_zoom > 1.001f || cnt + MapCollent_GetCount() == 1)
+	if (s_zoom > 1.001f || cnt + MiniMapStore_GetCount() == 1)
 	{
 		s_cx = lastE;
 		s_cy = lastN;
@@ -338,29 +338,30 @@ static void MapView_DrawScaleBar(uint8_t toBmp)
 static void MapView_DrawTopology(void)
 {
     uint16_t i;
-    for (i = 0; i < MapCollent_GetCount(); i++)
+    for (i = 0; i < MiniMapStore_GetRouteCount(); i++)
     {
-        minimap *node = MapCollent_GetByIndex(i);
-        minimap *links[2];
-        int x, y, j;
-        links[0] = node->E;
-        links[1] = node->N;
-        MapView_ProjectM(node->y / 100.0f, node->x / 100.0f, &x, &y);
+        const MiniMapRoute_TypeDef *route = MiniMapStore_GetRoute(i);
+        MiniMapTile_TypeDef *from = MiniMapStore_GetMap(route->from);
+        MiniMapTile_TypeDef *to = MiniMapStore_GetMap(route->to);
+        int fx, fy, tx, ty;
+        if (!from || !to || (route->bidirectional && route->from > route->to)) continue;
+        MapView_ProjectM(from->info.sign[1] * (MINIMAP_H * MINIMAP_CELL_CM / 100.0f),
+                         from->info.sign[0] * (MINIMAP_W * MINIMAP_CELL_CM / 100.0f), &fx, &fy);
+        MapView_ProjectM(to->info.sign[1] * (MINIMAP_H * MINIMAP_CELL_CM / 100.0f),
+                         to->info.sign[0] * (MINIMAP_W * MINIMAP_CELL_CM / 100.0f), &tx, &ty);
         s_lineColor = 0x808080;
-        for (j = 0; j < 2; j++)
-        {
-            int tx, ty;
-            if (!links[j]) continue;
-            MapView_ProjectM(links[j]->y / 100.0f, links[j]->x / 100.0f, &tx, &ty);
-            MapView_LineLcd(x, y, tx, ty);
-        }
-        if (!MapView_InArea(x, y)) continue;
-        s_lineColor = node->type == MAP_PARK ? 0x00FFFF :
-                      node->type == MAP_UNLOAD ? 0xFFFF00 :
-                      node->type == MAP_INSPECT ? 0xFF00FF :
-                      node->type == MAP_TARGET ? 0xFF4040 : 0xFFFFFF;
-        MapView_LineLcd(x - 2, y, x + 2, y);
-        MapView_LineLcd(x, y - 2, x, y + 2);
+        MapView_LineLcd(fx, fy, tx, ty);
+    }
+    for (i = 0; i < MiniMapStore_GetCount(); i++)
+    {
+        MiniMapTile_TypeDef *map = MiniMapStore_GetByIndex(i);
+        int px, py;
+        MapView_ProjectM(map->info.sign[1] * (MINIMAP_H * MINIMAP_CELL_CM / 100.0f),
+                         map->info.sign[0] * (MINIMAP_W * MINIMAP_CELL_CM / 100.0f), &px, &py);
+        if (!MapView_InArea(px, py)) continue;
+        s_lineColor = map == MiniMapStore_GetActive() ? 0x00FF00 : 0x00FFFF;
+        MapView_LineLcd(px - 2, py, px + 2, py);
+        MapView_LineLcd(px, py - 2, px, py + 2);
     }
 }
 
@@ -561,7 +562,7 @@ void MapView_Refresh(uint8_t visible)
 	                    cnt != s_drawnCount ||
 	                    lastLat != s_drawnLatE7 ||
 	                    lastLon != s_drawnLonE7 ||
-                    MapCollent_GetCount() != s_drawnNodes);
+                    MiniMapStore_GetCount() != s_drawnMaps);
 
 	if (!changed) return;
 
@@ -571,7 +572,7 @@ void MapView_Refresh(uint8_t visible)
 	s_drawnCount  = cnt;
 	s_drawnLatE7  = lastLat;
 	s_drawnLonE7  = lastLon;
-	s_drawnNodes  = MapCollent_GetCount();
+	s_drawnMaps  = MiniMapStore_GetCount();
 	s_wasVisible  = 1;
 	s_forceRedraw = 0;
 }
@@ -585,7 +586,7 @@ void MapView_Refresh(uint8_t visible)
 *				并把轨迹CSV刷盘
 *
 *************************************************************************************************/
-uint8_t MapView_SaveToSd(void)
+uint8_t MapView_SaveToSdAs(const char *path)
 {
 	if (!NavLog_IsSdOk())
 	{
@@ -596,7 +597,7 @@ uint8_t MapView_SaveToSd(void)
 	MapView_RecalcFit();
 	MapView_RenderBmp();
 
-	if (!NavLog_WriteBmp1bpp(s_bits, MAP_AREA_W, MAP_AREA_H, MAP_BMP_FG, MAP_BMP_BG))
+	if (!NavLog_WriteBmp1bppAs(path, s_bits, MAP_AREA_W, MAP_AREA_H, MAP_BMP_FG, MAP_BMP_BG))
 	{
 		return 0;
 	}
@@ -605,4 +606,9 @@ uint8_t MapView_SaveToSd(void)
 	printf("[MAP] saved %lu points, grid=%.0fm, zoom=%.2f\r\n",
 	       (unsigned long)NavLog_GetCount(), s_gridM, s_zoom);
 	return 1;
+}
+
+uint8_t MapView_SaveToSd(void)
+{
+    return MapView_SaveToSdAs(NavLog_GetBmpPath());
 }

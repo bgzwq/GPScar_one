@@ -34,7 +34,39 @@ static pFONT *LCD_CHFonts;		   // 中文字体（同时也包含英文字体）
 // 因此开辟一片缓冲区，先将需要显示的数据写进缓冲区，最后再批量写入显存。
 // 用户可以根据实际情况去修改此处缓冲区的大小，
 // 例如，用户需要显示32*32的汉字时，需要的大小为 32*32*2 = 2048 字节（每个像素点占2字节）
-uint16_t  LCD_Buff[1024];        // LCD缓冲区，16位宽（每个像素点占2字节）
+uint16_t  LCD_Buff[1024];
+
+/*------------------------------------------------------------------------------------------
+ * 【SPI 等待超时保护】
+ *   原来每处 SPI 等待都是无上限 while:
+ *       LCD_WaitTxEmpty();
+ *       LCD_WaitNotBusy();
+ *   一旦 SPI3 被意外关掉(SPE=0)、BSY 卡住、或者时钟没开, 刷屏函数就永久停在这里。
+ *   而刷屏在 UiTask 里, 结果就是"界面定格 + 按键全无反应", 而且不打印任何东西。
+ *   现在统一走这两个带计数的等待: 正常情况一次都不会触发超时(0 额外开销),
+ *   异常时最多空转 20 万次(约 3~5ms)就放行, 宁可这一帧画花, 也不让系统卡死。
+ *----------------------------------------------------------------------------------------*/
+#define LCD_SPI_WAIT_MAX   200000u
+
+static void LCD_WaitTxEmpty(void)
+{
+	uint32_t guard = LCD_SPI_WAIT_MAX;
+
+	while ((LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0)
+	{
+		if (--guard == 0) return;
+	}
+}
+
+static void LCD_WaitNotBusy(void)
+{
+	uint32_t guard = LCD_SPI_WAIT_MAX;
+
+	while ((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET)
+	{
+		if (--guard == 0) return;
+	}
+}        // LCD缓冲区，16位宽（每个像素点占2字节）
 
 struct	//LCD相关参数结构体
 {
@@ -162,13 +194,13 @@ void LCD_SPI_Config(void)
 void  LCD_WriteCommand(uint8_t lcd_command)
 {
 
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); 	// 先判断SPI是否空闲，等待通信完成
+	LCD_WaitNotBusy(); 	// 先判断SPI是否空闲，等待通信完成
 	
 	LCD_DC_Command;	//	DC引脚输出低，代表写指令	
 
 	LCD_SPI->DR = lcd_command;		// 发送数据
-	while( (LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0);		// 等待发送缓冲区清空
-	while( (LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET);	//	等待通信完成
+	LCD_WaitTxEmpty();		// 等待发送缓冲区清空
+	LCD_WaitNotBusy();	//	等待通信完成
 
 	LCD_DC_Data;	//	DC引脚输出高，代表写数据		
 
@@ -186,7 +218,7 @@ void  LCD_WriteCommand(uint8_t lcd_command)
 void  LCD_WriteData_8bit(uint8_t lcd_data)
 {
 	LCD_SPI->DR = lcd_data;									// 发送数据
-	while ( (LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0);	// 等待发送缓冲区清空
+	LCD_WaitTxEmpty();	// 等待发送缓冲区清空
 }
 
 /****************************************************************************************************************************************
@@ -201,9 +233,9 @@ void  LCD_WriteData_8bit(uint8_t lcd_data)
 void  LCD_WriteData_16bit(uint16_t lcd_data)
 {
 	LCD_SPI->DR = lcd_data>>8;								// 发送数据，高8位
-	while ( (LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0);	// 等待发送缓冲区清空	
+	LCD_WaitTxEmpty();	// 等待发送缓冲区清空	
 	LCD_SPI->DR = lcd_data;									// 发送数据，低8位
-	while ( (LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0);	// 等待发送缓冲区清空	
+	LCD_WaitTxEmpty();	// 等待发送缓冲区清空	
 }
 
 
@@ -230,10 +262,10 @@ void  LCD_WriteBuff(uint16_t *DataBuff, uint16_t DataSize)
 	{
 
 		LCD_SPI->DR = DataBuff[i];
-		while ( (LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0);	
+		LCD_WaitTxEmpty();	
 
 	}
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); //	等待通信完成
+	LCD_WaitNotBusy(); //	等待通信完成
 	LCD_CS_H;	// 片选拉高	
 	
 	LCD_SPI->CR1 &= 0xFFBF;	// 关闭SPI
@@ -339,7 +371,7 @@ void SPI_LCD_Init(void)
  // 打开显示指令，LCD控制器在刚上电、复位时，会自动关闭显示 
 	LCD_WriteCommand(0x29);       // 打开显示  	
 
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); //	等待通信完成
+	LCD_WaitNotBusy(); //	等待通信完成
 	LCD_CS_H;	// 片选拉高		
 
 // 以下进行一些驱动的默认设置
@@ -379,7 +411,7 @@ void LCD_SetAddress(uint16_t x1,uint16_t y1,uint16_t x2,uint16_t y2)
 
 	LCD_WriteCommand(0x2c);			//	开始写入显存，即要显示的颜色数据
 	
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); //	等待通信完成
+	LCD_WaitNotBusy(); //	等待通信完成
 	LCD_CS_H;	// 片选拉高		
 	
 }
@@ -488,7 +520,7 @@ void LCD_SetDirection(uint8_t direction)
       LCD.Height     = LCD_Height;				
    }     
    
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); //	等待通信完成
+	LCD_WaitNotBusy(); //	等待通信完成
 	LCD_CS_H;	// 片选拉高			
 }
 
@@ -535,10 +567,10 @@ void LCD_Clear(void)
 	{
 
 		LCD_SPI->DR = LCD.BackColor;
-		while ( (LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0);	
+		LCD_WaitTxEmpty();	
 
 	}
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); //	等待通信完成
+	LCD_WaitNotBusy(); //	等待通信完成
 	LCD_CS_H;	// 片选拉高	
 	
 	LCD_SPI->CR1 &= 0xFFBF;	// 关闭SPI
@@ -564,7 +596,7 @@ void LCD_Clear(void)
 
 void LCD_ClearRect(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
 {
-	uint16_t i;
+	uint32_t i;		/* 原来是 uint16_t: 填充像素超过 65535 会回绕 -> 死循环 */
 
    LCD_SetAddress( x, y, x+width-1, y+height-1);	// 设置坐标	
 
@@ -578,10 +610,10 @@ void LCD_ClearRect(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
 	{
 
 		LCD_SPI->DR = LCD.BackColor;
-		while ( (LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0);	
+		LCD_WaitTxEmpty();	
 
 	}
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); //	等待通信完成
+	LCD_WaitNotBusy(); //	等待通信完成
 	LCD_CS_H;	// 片选拉高	
 	
 	LCD_SPI->CR1 &= 0xFFBF;	// 关闭SPI
@@ -621,7 +653,7 @@ void LCD_DrawPoint(uint16_t x,uint16_t y,uint32_t color)
 
 	LCD_WriteData_16bit(rgb565)	;
 	
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); //	等待通信完成
+	LCD_WaitNotBusy(); //	等待通信完成
 	LCD_CS_H;	// 片选拉高		
 } 
 
@@ -1268,7 +1300,7 @@ void LCD_FillCircle(uint16_t x, uint16_t y, uint16_t r)
 
 void LCD_FillRect(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
 {
-	uint16_t i;
+	uint32_t i;		/* 同上: 大块填充不能用 16 位计数器 */
 
    LCD_SetAddress( x, y, x+width-1, y+height-1);	// 设置坐标	
 
@@ -1282,10 +1314,10 @@ void LCD_FillRect(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
 	{
 
 		LCD_SPI->DR = LCD.Color;
-		while ( (LCD_SPI->SR & SPI_I2S_FLAG_TXE) == 0);	
+		LCD_WaitTxEmpty();	
 
 	}
-	while((LCD_SPI->SR & SPI_I2S_FLAG_BSY) != RESET); //	等待通信完成
+	LCD_WaitNotBusy(); //	等待通信完成
 	LCD_CS_H;	// 片选拉高	
 	
 	LCD_SPI->CR1 &= 0xFFBF;	// 关闭SPI

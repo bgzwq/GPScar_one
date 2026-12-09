@@ -28,5 +28,12 @@
 
 void  Usart_Config (void);	// USART锟斤拷始锟斤拷锟斤拷锟斤拷
 
+/*---------------------- [DIAG] 裸串口输出 ----------------------------*/
+/* 不取 printf 的互斥量、不依赖调度器, 可以在中断/断言钩子里直接调用。
+ * 只给启动/看门狗/异常用; 正常日志仍然走 printf。每个字节都有重试上限。 */
+void  Dbg_RawPutc(char c);
+void  Dbg_RawPuts(const char *s);
+void  Dbg_RawU32(uint32_t v);
+
 #endif //__USART_H
 

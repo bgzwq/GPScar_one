@@ -1,25 +1,26 @@
 /***
 	*************************************************************************************************
 	*	@file  	lanyacon.c
-	*	@brief  蓝牙摇杆遥控 (4字节帧: 0xA5 + X + Y + 按键)
+	*	@brief  蓝牙摇杆遥控 (5字节帧: 0xA5 + X + Y + 按键 + 0x5A)
    *************************************************************************************************
    *  @description
 	*
 	*  如果蓝牙模块连接上，则启动蓝牙控制模式
 	*  蓝牙接收到的指令，控制小车的运动
 	*  数据格式如下：
-	*  总共4字节，采集1个摇杆（2路ADC）+ 1个按键，
-	*  帧头：0xA5
+	*  总共5字节，采集1个摇杆（2路ADC）+ 1个按键，带帧尾校验，
+	*  帧头：0xA5，帧尾：0x5A
 	*  x轴（0~255）: 0x00表示左极限，0xFF表示右极限
 	*  y轴（0~255）: 0x00表示上极限，0xFF表示下极限
-	*  按键：0x00表示未按下，0x01表示按下；按下即急停,
+	*  Key: 0x00=released, 0x01=e-stop; special task 1 uses 0x04=route return
 	*  消抖确认的按下沿翻转全部车身LED作急停指示(再按一次熄灭)
 	*
 	*  实现说明:
 	*    1. LanyaCon_Feed() 由 main.c 的蓝牙字节处理(App_BTProcess)逐字节喂入,
 	*       属于遥控帧的字节被消费(返回1), 其余字节继续走单字符指令
-	*    2. 摇杆转差速: 左轮 = 前进量+转向量/2, 右轮 = 前进量-转向量/2
-	*    3. 运动控制仅在手动模式(MODE_MANUAL)下生效, 急停任何模式都生效
+	*    2. 摇杆转差速: 左轮 = 前进量+转向量/2, 右轮 = 前进量-转向量/2;
+	*       前进/后退斜转时内侧轮最低降到0, 不反向; 纯左/右仍原地转向
+	*    3. 运动控制仅在手动模式(MODE_MANUAL)与避障模式(MODE_AVOID)下生效, 急停任何模式都生效
 	*    4. 按键存在物理抖动, 原始状态需稳定 LANYA_BTN_DEBOUNCE_MS 才确认;
 	*       急停停车本身立即执行不等消抖(保证安全), 消抖只用于LED翻转
 	*    5. 500ms收不到新帧自动停车(掉线保护)
@@ -29,13 +30,18 @@
 
 #include "lanyacon.h"
 #include "car.h"
+#include "push_return.h"
 #include "car_led.h"
 #include "menu.h"
+#include "task_lxp.h"
+#include "arm_link.h"
+#include "pick_task.h"
 #include "timer.h"
+#include "estop.h"
 
 /*---------------------- 静态状态 ----------------------------*/
 static LanyaCon_DataTypeDef s_ly;			// 最新遥控数据
-static uint8_t  s_rxBuf[3];					// 帧头之后的 X/Y/按键
+static uint8_t  s_rxBuf[4];					// 帧头之后的 X/Y/按键/帧尾
 static uint8_t  s_rxCnt  = 0;				// 已收到的帧内字节数(0=等待帧头)
 static uint32_t s_lastFrameMs = 0;			// 最后一个完整帧的时间戳
 static uint8_t  s_wasControlling = 0;		// 上一拍是否真的在用摇杆驱动底盘
@@ -54,16 +60,17 @@ static uint32_t s_btnChangeMs  = 0;			// 按键消抖: 原始状态最近一次变化的时间戳
 static void LanyaCon_DebounceButton(void)
 {
 	uint32_t now = Get_Ms();
+	uint8_t pressed = (s_ly.button == 1) ? 1 : 0;
 
-	if (s_ly.button != s_btnCandidate)
+	if (pressed != s_btnCandidate)
 	{
-		s_btnCandidate = s_ly.button;	// 原始状态变化, 重新计时
+		s_btnCandidate = pressed;	// 原始状态变化, 重新计时
 		s_btnChangeMs  = now;
 	}
-	else if (s_ly.button != s_btnDebounced &&
+	else if (pressed != s_btnDebounced &&
 			 (uint32_t)(now - s_btnChangeMs) >= LANYA_BTN_DEBOUNCE_MS)
 	{
-		s_btnDebounced = s_ly.button;	// 稳定超时, 确认新状态
+		s_btnDebounced = pressed;	// 稳定超时, 确认新状态
 		if (s_btnDebounced)				// 确认按下的上升沿: 翻转全部车身LED
 		{
 			CarLED_Toggle(CAR_LED1);
@@ -86,17 +93,53 @@ static void LanyaCon_Apply(void)
 
 	LanyaCon_DebounceButton();
 
-	if (s_ly.button)	// 按键=急停, 任何模式都生效(立即停车, 不等消抖)
+	if (s_ly.button == 5)	// ESP键码5: 绝对优先, 取消机械臂/自动任务后继续按摇杆手动
+	{
+		PickTask_EspOverride();
+	}
+	else if (s_ly.button == 10)	// ESP键码10(0x0A): 停车(协议v1后链路不再发AF帧)
 	{
 		Car_Stop();
+		s_ly.result = LANYA_RESULT_SPECIAL;
+		s_wasControlling = 0;
+		return;
+	}
+	else if (s_ly.button == 11)	// ESP键码11(0x0B): 停车(协议v1后链路不再发AF帧)
+	{
+		Car_Stop();
+		s_ly.result = LANYA_RESULT_SPECIAL;
+		s_wasControlling = 0;
+		return;
+	}
+	else if (s_ly.button && SpecialTask_OnBluetoothKey(s_ly.button))
+	{
+		s_ly.result = LANYA_RESULT_SPECIAL;
+		s_wasControlling = 0;
+		return;
+	}
+	else if (s_ly.button)	// 其它非零按键保持原来的立即停车行为
+	{
+		Car_Stop();
+		s_ly.result = LANYA_RESULT_STOP;
 		s_wasControlling = 0;
 		return;
 	}
 
-	if (g_mode != MODE_MANUAL)
+	if (Estop_IsActive())
 	{
+		Car_Stop();
+		s_ly.result = LANYA_RESULT_ESTOP;
 		s_wasControlling = 0;
-		return;			// 只有手动模式响应摇杆
+		return;
+	}
+
+	if (g_mode == MODE_IDLE) App_SetMode(MODE_MANUAL);
+	/* 避障模式下K230的A5/26运动指令同样生效(绝对优先, 避障只在无指令时接管) */
+	if (g_mode != MODE_MANUAL && g_mode != MODE_AVOID)
+	{
+		s_ly.result = LANYA_RESULT_MODE;
+		s_wasControlling = 0;
+		return;
 	}
 
 	/* 摇杆偏移: 上推=前进为正, 右推=右转为正 */
@@ -111,9 +154,23 @@ static void LanyaCon_Apply(void)
 	left  = (int16_t)((fwd + turn / 2) * LANYA_SPEED_MAX / LANYA_CENTER);
 	right = (int16_t)((fwd - turn / 2) * LANYA_SPEED_MAX / LANYA_CENTER);
 
+	if (fwd > 0)
+	{
+		if (left < 0) left = 0;
+		if (right < 0) right = 0;
+	}
+	else if (fwd < 0)
+	{
+		if (left > 0) left = 0;
+		if (right > 0) right = 0;
+	}
+
 	if (left == 0 && right == 0)
 	{
-		Car_Stop();
+		/* A centered joystick frame must not cancel an automatic return. */
+		if (Car_GetActiveSrc() != CAR_SRC_AUTO_RETURN &&
+			PushReturn_GetStatus()->state != PUSH_RETURN_RETURNING) Car_Stop();
+		s_ly.result = LANYA_RESULT_STOP;
 		s_wasControlling = 0;
 		return;
 	}
@@ -121,6 +178,7 @@ static void LanyaCon_Apply(void)
 	/* M1 M2 左侧, M3 M4 右侧 */
 	/* 只投递"左右两侧速度", 真正写电机在 ControlTask(4个轮子一次写完, 不会半截) */
 	Car_PostLR(CAR_SRC_MANUAL, left, right);
+	s_ly.result = LANYA_RESULT_RUN;
 	s_wasControlling = 1;
 }
 
@@ -131,7 +189,7 @@ static void LanyaCon_Apply(void)
 *
 *	返 回 值:	1 - 该字节属于遥控帧(已消费), 0 - 与遥控帧无关
 *
-*	函数功能:	4字节帧组帧状态机, 收到完整帧立即执行运动控制
+*	函数功能:	5字节帧组帧状态机, 校验帧尾后立即执行运动控制
 *
 *************************************************************************************************/
 uint8_t LanyaCon_Feed(uint8_t byte)
@@ -144,14 +202,22 @@ uint8_t LanyaCon_Feed(uint8_t byte)
 	}
 
 	s_rxBuf[s_rxCnt - 1] = byte;
-	if (++s_rxCnt < 4) return 1;				// 帧未收满
-	s_rxCnt = 0;								// 收满4字节, 复位等下一帧
+	if (++s_rxCnt < 5) return 1;				// 帧未收满
+	s_rxCnt = 0;								// 收满5字节, 复位等下一帧
+	if (s_rxBuf[3] != LANYA_FRAME_TAIL)
+	{
+		s_ly.errors++;
+		s_ly.result = LANYA_RESULT_FRAME_ERROR;
+		if (byte == LANYA_FRAME_HEAD) s_rxCnt = 1;
+		return 1;
+	}
 
 	s_ly.x      = s_rxBuf[0];
 	s_ly.y      = s_rxBuf[1];
-	s_ly.button = (s_rxBuf[2] != 0) ? 1 : 0;
+	s_ly.button = s_rxBuf[2];
 
 	s_ly.online = 1;
+	s_ly.frames++;
 	s_lastFrameMs = Get_Ms();
 
 	LanyaCon_Apply();
@@ -167,6 +233,15 @@ uint8_t LanyaCon_Feed(uint8_t byte)
 LanyaCon_DataTypeDef *LanyaCon_GetData(void)
 {
 	return &s_ly;
+}
+
+const char *LanyaCon_GetResultName(void)
+{
+	static const char *const names[] = {
+		"WAIT", "RUN", "STOP", "SPECIAL", "MODE BLOCK", "ESTOP", "BAD TAIL", "TIMEOUT"
+	};
+	if (s_ly.result >= sizeof(names) / sizeof(names[0])) return "UNKNOWN";
+	return names[s_ly.result];
 }
 
 /*************************************************************************************************
@@ -186,6 +261,7 @@ void LanyaCon_Task(uint32_t now)
 	if (s_ly.online && (uint32_t)(now - s_lastFrameMs) > LANYA_TIMEOUT_MS)
 	{
 		s_ly.online = 0;
+		s_ly.result = LANYA_RESULT_TIMEOUT;
 		if (s_wasControlling)
 		{
 			s_wasControlling = 0;

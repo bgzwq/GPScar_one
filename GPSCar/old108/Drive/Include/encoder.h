@@ -11,10 +11,10 @@
 #define ENCODER_NUM	4
 
 /* 若编码器读数方向与电机正转方向相反, 把对应宏改为 1 */
-#define ENCODER1_DIR_FLIP	0
+#define ENCODER1_DIR_FLIP	1
 #define ENCODER2_DIR_FLIP	0
 #define ENCODER3_DIR_FLIP	0
-#define ENCODER4_DIR_FLIP	0
+#define ENCODER4_DIR_FLIP	1
 
 /*---------------------- 函数声明 ----------------------------*/
 
